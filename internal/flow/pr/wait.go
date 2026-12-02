@@ -261,7 +261,7 @@ func read(ctx context.Context, o Options) (snapshot, error) {
 
 	owner, name, _ := strings.Cut(o.Repo, "/")
 	// --paginate follows reviewThreads by $endCursor; --slurp returns every page.
-	out, err = o.GH(ctx, "api", "graphql", "--paginate", "--slurp", "-F", "o="+owner, "-F", "n="+name, "-F", fmt.Sprintf("p=%d", o.PR), "-f", "query="+threadsQuery)
+	out, err = o.GH(ctx, "api", "graphql", "--paginate", "--slurp", "-f", "o="+owner, "-f", "n="+name, "-F", fmt.Sprintf("p=%d", o.PR), "-f", "query="+threadsQuery)
 	if err != nil {
 		return snap, err
 	}
