@@ -21,10 +21,10 @@ const module = "github.com/TysonLabs/agentctl"
 
 func TestImportBoundary(t *testing.T) {
 	root := filepath.Join("..", "..")
-	for _, violation := range boundaryViolations(t, root, ".", []string{"internal/flow", "internal/cfg", "internal/setup", "cmd"}) {
+	for _, violation := range boundaryViolations(t, root, ".", []string{"internal/flow", "internal/cfg", "internal/setup", "internal/brain", "cmd"}) {
 		t.Errorf("agentctl %s", violation)
 	}
-	flowBanned := []string{"internal/client", "internal/registry", "internal/cli", "internal/cfg", "internal/setup"}
+	flowBanned := []string{"internal/client", "internal/registry", "internal/cli", "internal/cfg", "internal/setup", "internal/brain"}
 	entries := []string{"cmd/agentflow"}
 	err := filepath.WalkDir(filepath.Join(root, "internal", "flow"), func(path string, de os.DirEntry, err error) error {
 		if err != nil || !de.IsDir() {
@@ -43,6 +43,11 @@ func TestImportBoundary(t *testing.T) {
 	// agentsetup writes into the harnesses' folders and needs no credentials.
 	for _, violation := range boundaryViolations(t, root, "cmd/agentsetup", []string{"internal/client", "internal/registry", "internal/keychain", "internal/cli", "internal/cfg", "internal/flow"}) {
 		t.Errorf("agentsetup %s", violation)
+	}
+	// agentbrain needs no credentials and no network. From agentflow it uses
+	// only the lessons parser, for the one-time import.
+	for _, violation := range boundaryViolations(t, root, "cmd/agentbrain", []string{"internal/client", "internal/registry", "internal/keychain", "internal/cli", "internal/cfg", "internal/setup", "internal/flow/cli", "internal/flow/agent", "internal/flow/pr", "internal/flow/ship"}) {
+		t.Errorf("agentbrain %s", violation)
 	}
 	reported := map[string]bool{}
 	for _, entry := range entries {
