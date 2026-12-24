@@ -8,7 +8,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/TysonLabs/agentctl/internal/brain"
@@ -137,5 +139,51 @@ func TestTheOldLessonsCommandsPointToAgentbrain(t *testing.T) {
 	}
 	if code, _, errOut := run(t, "codex", "--prompt", "p", "--no-recall"); code != 1 || !strings.Contains(errOut, "needs --protocol") {
 		t.Errorf("--no-recall without --protocol: exit %d %s", code, errOut)
+	}
+}
+
+func TestReviewNotesDoNotExceedPromptCap(t *testing.T) {
+	repo := protocolRepo(t)
+	s := learnNote(t, repo, "Fresh packages need a marker comment")
+	sent := fakeAgent(t, "codex", protocolFinal)
+	args := []string{"codex", "--dir", repo, "--uncommitted", "--out", t.TempDir(),
+		"--prompt", "a fresh package with a marker", "--protocol", "review"}
+	if code, out, errOut := run(t, append(args, "--no-recall")...); code != 0 {
+		t.Fatalf("baseline exit %d\n%s%s", code, out, errOut)
+	}
+	baseline, err := os.ReadFile(sent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := run(t, append(args, "--max-prompt-bytes", strconv.Itoa(len(baseline)))...)
+	if code != 0 {
+		t.Fatalf("exit %d\n%s%s", code, out, errOut)
+	}
+	got, err := os.ReadFile(sent)
+	if err != nil || !bytes.Equal(got, baseline) || strings.Contains(out, `"notes"`) {
+		t.Fatalf("expected the baseline review without notes: %v\n%s", err, out)
+	}
+	if st, err := s.Summarize(context.Background(), 1); err != nil || st.Shown != 0 {
+		t.Fatalf("omitted notes counted as shown: %+v, %v", st, err)
+	}
+}
+
+// Reviews run in parallel, so they write at the same moment.
+func TestReviewsEndingTogetherKeepTheirVerdicts(t *testing.T) {
+	repo := protocolRepo(t)
+	s := learnNote(t, repo, "Fresh packages need a marker comment")
+	fakeAgent(t, "codex", strings.Replace(protocolFinal, "new.go:1", "new.go:1 [learned 1]", 1))
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			var out, errOut bytes.Buffer
+			if code := Run([]string{"codex", "--dir", repo, "--uncommitted", "--prompt", "a fresh package with a marker", "--protocol", "review"}, &out, &errOut); code != 0 || strings.Contains(out.String(), "warnings") {
+				t.Errorf("exit %d\n%s%s", code, out.String(), errOut.String())
+			}
+		})
+	}
+	wg.Wait()
+	if st, err := s.Summarize(context.Background(), 1); err != nil || st.Shown != 8 || st.Used != 8 {
+		t.Errorf("stats = %+v, %v", st, err)
 	}
 }

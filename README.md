@@ -448,9 +448,9 @@ appears.
 the changed files. The reviewer does its open review first, checks the diff against those notes,
 and ends with a verdict on each: `used`, `ok` (it applies, and the change respects it),
 `irrelevant` or `wrong`. agentflow records the verdicts, so notes that never help stop appearing.
-The JSON has them under `"notes"`, with the `recall_id`. If a note misled the reviewer, say so:
-`agentbrain feedback <recall_id> --wrong <id>`. Without a database there are no notes, and a
-database problem is a warning, never a failed review. `--no-recall` leaves the notes out.
+The JSON has them under `"notes"`, with the `recall_id`. If a note misled the reviewer, run
+`agentbrain feedback <recall_id> --wrong <id>`. The review continues without notes when the
+database is unavailable or the notes would exceed the prompt cap. `--no-recall` leaves the notes out.
 
 ### `agentflow coderabbit`: run the CodeRabbit CLI's local review safely
 
@@ -1223,9 +1223,9 @@ recall entries and report the verdicts by themselves. For other work, run `recal
 a change and `feedback` after it. When a reviewer's finding turns out to be wrong, save it with a
 title that starts with `False alarm:`, so the next reviewer does not repeat it.
 
-`agentbrain import-lessons --dir DIR` copies a folder of Markdown lessons once, with their counts,
-and does not change it. It is for folders that the former `agentflow lessons` command kept: the
-package doc in `internal/brain/lessons` has the format. A second run adds only what is new.
+`agentbrain import-lessons --dir DIR` copies Markdown lessons and reviewer false positives with
+their counts. It reads folders that the former `agentflow lessons` command kept without changing
+them. The package doc in `internal/brain/lessons` has the format. A second run adds only what is new.
 
 In a sandbox that cannot write the database, `recall` still answers but records nothing.
 

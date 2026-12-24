@@ -337,20 +337,24 @@ func runAgent(ctx context.Context, name string, b agent.Backend, args []string, 
 	o.Bin = os.Getenv("AGENTFLOW_" + strings.ToUpper(name))
 
 	var notes recalled
-	if proto != agent.ProtocolNone && !noRecall {
-		notes = recallNotes(ctx, o.Dir, brief, o.Scope)
-		// Before BuildPrompt, so the diff stays last and the size cap counts the section.
-		if section := agent.NotesSection(notes.list); section != "" {
-			prompt = strings.TrimRight(prompt, "\n") + "\n\n" + section
-		}
-	}
-
 	if prompt != "" {
 		built, err := agent.BuildPrompt(o.Dir, prompt, o.Scope, maxBytes)
 		if err != nil {
 			return fail("%v", err)
 		}
 		o.Prompt = built
+		if proto != agent.ProtocolNone && !noRecall {
+			prefix := strings.TrimRight(prompt, "\n")
+			var diff string
+			if o.Scope.IsSet() {
+				// BuildPrompt appends the diff after this prefix.
+				diff = built[len(prefix):]
+			}
+			notes = recallNotes(ctx, o.Dir, brief, o.Scope, maxBytes-len(prefix)-len("\n\n")-len(diff))
+			if notes.section != "" {
+				o.Prompt = prefix + "\n\n" + notes.section + diff
+			}
+		}
 	} else if err := agent.ValidateScope(o.Dir, o.Scope); err != nil {
 		return fail("%v", err)
 	}

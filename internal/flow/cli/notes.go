@@ -17,13 +17,14 @@ type recalled struct {
 	path     string // the database
 	recallID string
 	list     []agent.Note
+	section  string
 	warning  string
 }
 
 // recallNotes asks agentbrain which entries fit the brief and the changed
 // files. Notes are a help, not a condition: a problem is a warning, and the
 // review runs without them.
-func recallNotes(ctx context.Context, dir, brief string, scope agent.Scope) recalled {
+func recallNotes(ctx context.Context, dir, brief string, scope agent.Scope, maxSectionBytes int) recalled {
 	home, _ := os.UserHomeDir()
 	r := recalled{path: brain.DefaultPath(home, os.Getenv)}
 	warn := func(err error) recalled {
@@ -45,16 +46,29 @@ func recallNotes(ctx context.Context, dir, brief string, scope agent.Scope) reca
 	var paths []string
 	if scope.IsSet() {
 		if paths, err = agent.ChangedPaths(dir, scope); err != nil {
-			return r // BuildPrompt reports the scope's error
+			return warn(err)
 		}
 	}
-	id, hits, err := s.Recall(ctx, brain.RecallRequest{Repo: repo, Dir: root, Paths: paths, Task: brief})
+	var list []agent.Note
+	var section string
+	id, hits, err := s.Recall(ctx, brain.RecallRequest{
+		Repo: repo, Dir: root, Paths: paths, Task: brief,
+		Accept: func(hits []brain.Hit) bool {
+			list = make([]agent.Note, 0, len(hits))
+			for _, h := range hits {
+				list = append(list, agent.Note{ID: h.ID, Title: h.Title, Check: h.Advice, Seen: h.Body, Stale: h.Recheck})
+			}
+			section = agent.NotesSection(list)
+			return len(section) <= maxSectionBytes
+		},
+	})
 	if err != nil {
 		return warn(err)
 	}
-	r.recallID = id
-	for _, h := range hits {
-		r.list = append(r.list, agent.Note{ID: h.ID, Title: h.Title, Check: h.Advice, Seen: h.Body, Stale: h.Recheck})
+	if len(hits) > 0 {
+		r.recallID, r.list, r.section = id, list, section
+	} else if section != "" && len(section) > maxSectionBytes {
+		r.warning = "no earlier notes: the notes do not fit within --max-prompt-bytes"
 	}
 	return r
 }

@@ -33,12 +33,13 @@ var camel = regexp.MustCompile(`\b[A-Za-z]+[a-z0-9][A-Z][A-Za-z0-9]*\b`)
 
 // RecallRequest describes the work at hand.
 type RecallRequest struct {
-	Repo  string
-	Dir   string   // the checkout, to see which files have changed
-	Paths []string // files in hand, relative to Dir
-	Task  string
-	Limit int
-	Peek  bool // do not record that the entries were shown
+	Repo   string
+	Dir    string   // the checkout, to see which files have changed
+	Paths  []string // files in hand, relative to Dir
+	Task   string
+	Limit  int
+	Peek   bool             // do not record that the entries were shown
+	Accept func([]Hit) bool // optional; discard hits before recording them if false
 }
 
 // Hit is one entry that fits the work.
@@ -91,6 +92,9 @@ func (s *Store) Recall(ctx context.Context, r RecallRequest) (string, []Hit, err
 					hits[i].Recheck = append(hits[i].Recheck, f.Path)
 				}
 			}
+		}
+		if len(hits) > 0 && r.Accept != nil && !r.Accept(hits) {
+			hits = nil
 		}
 		if r.Peek || s.ReadOnly || len(hits) == 0 {
 			return nil

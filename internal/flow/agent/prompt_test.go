@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -46,6 +47,25 @@ func TestPromptWithoutScopeIsUnchanged(t *testing.T) {
 	got, err := BuildPrompt(t.TempDir(), "just this", Scope{}, 0)
 	if err != nil || got != "just this" {
 		t.Fatalf("got %q, %v", got, err)
+	}
+}
+
+func TestChangedPathsUsesGitFileNames(t *testing.T) {
+	dir := gitRepo(t)
+	gitT(t, dir, "mv", "a.go", "renamed.go")
+	write(t, dir, "space name.go", "package a\n")
+	write(t, dir, "café.go", "package a\n")
+	write(t, dir, "image.dat", "\x00\x01\x02")
+	got, err := ChangedPaths(dir, Scope{Uncommitted: true})
+	slices.Sort(got)
+	want := []string{"a.go", "café.go", "image.dat", "renamed.go", "space name.go"}
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("changed paths = %q, %v, want %q", got, err, want)
+	}
+	write(t, dir, "b/untracked.go", "package b\n")
+	got, err = ChangedPaths(filepath.Join(dir, "b"), Scope{Uncommitted: true, Paths: []string{"untracked.go"}})
+	if err != nil || !slices.Equal(got, []string{"b/untracked.go"}) {
+		t.Fatalf("changed paths from subdirectory = %q, %v", got, err)
 	}
 }
 

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
-	"regexp"
 	"slices"
 	"strings"
 )
@@ -28,7 +27,7 @@ func (e *TooLargeError) Error() string {
 func BuildPrompt(dir, userPrompt string, s Scope, maxBytes int) (string, error) {
 	prompt := userPrompt
 	if s.IsSet() {
-		diff, label, err := scopedDiff(dir, s)
+		diff, label, err := scopedDiff(dir, s, false)
 		if err != nil {
 			return "", err
 		}
@@ -57,7 +56,7 @@ func BuildPrompt(dir, userPrompt string, s Scope, maxBytes int) (string, error) 
 // ValidateScope checks that a native review scope is valid and non-empty.
 // BuildPrompt performs the same check while obtaining the diff to inline.
 func ValidateScope(dir string, s Scope) error {
-	diff, _, err := scopedDiff(dir, s)
+	diff, _, err := scopedDiff(dir, s, false)
 	if err != nil {
 		return err
 	}
@@ -67,25 +66,32 @@ func ValidateScope(dir string, s Scope) error {
 	return nil
 }
 
-var changedPathRe = regexp.MustCompile(`(?m)^(?:--- a|\+\+\+ b)/(\S.*)$`)
-
 // ChangedPaths lists the files that a scope's diff changes, by their path in
 // the repository.
 func ChangedPaths(dir string, s Scope) ([]string, error) {
-	diff, _, err := scopedDiff(dir, s)
+	names, _, err := scopedDiff(dir, s, true)
+	if err != nil {
+		return nil, err
+	}
 	var out []string
-	for _, m := range changedPathRe.FindAllStringSubmatch(diff, -1) {
-		if !slices.Contains(out, m[1]) {
-			out = append(out, m[1])
+	for path := range strings.SplitSeq(names, "\x00") {
+		if path != "" && !slices.Contains(out, path) {
+			out = append(out, path)
 		}
 	}
-	return out, err
+	return out, nil
 }
 
-// scopedDiff renders the diff for a scope, with renames detected (-M) so a
-// moved file is not shown as a delete plus an add.
-func scopedDiff(dir string, s Scope) (diff, label string, err error) {
-	base := []string{"-C", dir, "diff", "--no-color", "--no-ext-diff", "-M"}
+// scopedDiff renders the patch or NUL-delimited paths for a scope.
+func scopedDiff(dir string, s Scope, namesOnly bool) (diff, label string, err error) {
+	flags := []string{"--no-color", "--no-ext-diff"}
+	if namesOnly {
+		// List both paths of a rename so notes about the old path still match.
+		flags = append(flags, "--no-renames", "--name-only", "-z")
+	} else {
+		flags = append(flags, "-M")
+	}
+	base := append([]string{"-C", dir, "diff"}, flags...)
 	var rangeArgs []string
 	switch {
 	case s.Base != "":
@@ -96,7 +102,8 @@ func scopedDiff(dir string, s Scope) (diff, label string, err error) {
 		// `commit^!` has no parent to name for a root commit and produces no
 		// useful patch for a merge. Show root commits against the empty tree
 		// and merge commits against their first parent.
-		args := []string{"-C", dir, "show", "--format=", "-m", "--first-parent", "--no-color", "--no-ext-diff", "-M", s.Commit, "--"}
+		args := append([]string{"-C", dir, "show", "--format=", "-m", "--first-parent"}, flags...)
+		args = append(args, s.Commit, "--")
 		args = append(args, s.Paths...)
 		out, err := git(args...)
 		if err != nil {
@@ -153,10 +160,17 @@ func scopedDiff(dir string, s Scope) (diff, label string, err error) {
 		return out, label, nil
 	}
 	// `git diff HEAD` omits untracked files; new files are often the point.
-	lsArgs := append([]string{"-C", dir, "ls-files", "--others", "--exclude-standard", "-z", "--"}, s.Paths...)
+	lsArgs := []string{"-C", dir, "ls-files", "--others", "--exclude-standard", "-z"}
+	if namesOnly {
+		lsArgs = append(lsArgs, "--full-name")
+	}
+	lsArgs = append(append(lsArgs, "--"), s.Paths...)
 	list, err := git(lsArgs...)
 	if err != nil {
 		return "", "", err
+	}
+	if namesOnly {
+		return out + list, label, nil
 	}
 	var b strings.Builder
 	b.WriteString(out)
