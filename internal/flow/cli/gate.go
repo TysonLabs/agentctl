@@ -42,6 +42,8 @@ services.toml (edit it with agentcfg gate <name>):
   --config PATH    services.toml (default: $AGENTCTL_CONFIG, then
                    ~/.config/agentctl/services.toml)
 
+  --format json|text  JSON result (default) or a text summary
+
 Every step runs, so one run reports every failure, unless a failed step has
 stop_on_fail. stdin is /dev/null. Each step leaves a receipt in
 <git-common-dir>/agentflow/gate/receipts.json keyed by the work tree's exact
@@ -90,6 +92,7 @@ func runGate(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&check, "check", false, "")
 	fs.StringVar(&tree, "tree", "", "")
 	fs.StringVar(&rev, "rev", "", "")
+	format := formatFlag(fs)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprint(stdout, gateUsage)
@@ -141,10 +144,12 @@ func runGate(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		out    any
 		status gate.Status
 		msg    string
+		text   func(int) string
 	)
 	if check {
 		res := gate.Check(ctx, o, tree, rev)
 		out, status, msg = res, res.Status, res.Error
+		text = func(code int) string { return gateCheckText(res, code) }
 		if res.Status == gate.StatusMissing {
 			msg = "no passing receipt for: " + strings.Join(res.Missing, ", ")
 		}
@@ -162,6 +167,7 @@ func runGate(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		defer unlock()
 		res := gate.Run(ctx, o)
+		text = func(code int) string { return gateRunText(res, code) }
 		out, status, msg = res, res.Status, res.Error
 		if msg == "" && !res.OK {
 			var bad []string
@@ -174,8 +180,11 @@ func runGate(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	b, _ := json.MarshalIndent(out, "", "  ")
-	_, _ = stdout.Write(append(b, '\n'))
 	code, ok := gateExitCodes[status]
+	if !ok {
+		code = 1
+	}
+	emit(stdout, *format, append(b, '\n'), func() string { return text(code) })
 	if !ok {
 		fmt.Fprintf(stderr, "agentflow gate: unknown result status %q\n", status)
 		return 1

@@ -116,6 +116,12 @@ func TestWorktreeNewScratchSweepAndDone(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	code, out, errOut = run(t, "worktree", "done", scratch.Path, "--dry-run", "--repo", repo, "--format", "text")
+	if code != 0 || !strings.HasPrefix(out, "worktree done: removable (dry run) (exit 0)\n") ||
+		!strings.Contains(out, "\npath: "+scratch.Path+"\n") {
+		t.Fatalf("scratch dry run text: exit %d out %s err %s", code, out, errOut)
+	}
+
 	code, out, errOut = run(t, "worktree", "done", scratch.Path, "--dry-run", "--repo", repo)
 	if code != 0 || !strings.Contains(out, `"ok": true`) || strings.Contains(out, `"removed"`) {
 		t.Fatalf("done --dry-run: exit %d out %s err %s", code, out, errOut)

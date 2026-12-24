@@ -218,7 +218,7 @@ func runWorktree(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	stale := []staleEntry{}
 	if sub == "done" {
 		if w, err := worktree.Find(list, repo, pos[0]); err == nil && isScratch(ctx, env, repo, w) {
-			return scratchDone(ctx, env, operationRepo, w, dryRun, noClean, cleanupTimeout, stdout, stderr)
+			return scratchDone(ctx, env, operationRepo, w, dryRun, noClean, cleanupTimeout, *format, stdout, stderr)
 		}
 	} else {
 		var ordinary []worktree.Worktree

@@ -44,7 +44,9 @@ parallel agents instead of a mkdir/sleep loop:
   the lock; kill the process group instead. Processes CMD leaves behind after
   a normal exit are not killed.
 
-status prints {"locks":[...]} on stdout: every lock with a file in the temp
+  --format json|text  JSON result (default) or a text summary for status
+
+status prints {"locks":[...]} on stdout by default: every lock with a file in the temp
 dir (or just N), each with held (a non-blocking flock test), the advisory
 holder record, and whether the holder pid is alive. A holder record on a lock
 that is not held is stale.
@@ -315,7 +317,12 @@ func runLockStatus(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(io.Discard)
 	var name string
 	fs.StringVar(&name, "name", "", "")
+	format := formatFlag(fs)
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(stdout, lockUsage)
+			return lockExitCodes.ok
+		}
 		return fail("%v (see: agentflow lock --help)", err)
 	}
 	if fs.NArg() > 0 {
@@ -337,6 +344,6 @@ func runLockStatus(args []string, stdout, stderr io.Writer) int {
 	out, _ := json.MarshalIndent(struct {
 		Locks []namedlock.State `json:"locks"`
 	}{locks}, "", "  ")
-	_, _ = stdout.Write(append(out, '\n'))
+	emit(stdout, *format, append(out, '\n'), func() string { return lockStatusText(locks, lockExitCodes.ok) })
 	return lockExitCodes.ok
 }

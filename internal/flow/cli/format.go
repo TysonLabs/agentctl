@@ -11,8 +11,11 @@ import (
 
 	"github.com/TysonLabs/agentctl/internal/flow/agent"
 	"github.com/TysonLabs/agentctl/internal/flow/coderabbit"
+	"github.com/TysonLabs/agentctl/internal/flow/gate"
 	"github.com/TysonLabs/agentctl/internal/flow/lessons"
+	"github.com/TysonLabs/agentctl/internal/flow/namedlock"
 	"github.com/TysonLabs/agentctl/internal/flow/pr"
+	"github.com/TysonLabs/agentctl/internal/flow/redcheck"
 	"github.com/TysonLabs/agentctl/internal/flow/render"
 	"github.com/TysonLabs/agentctl/internal/flow/ship"
 	"github.com/TysonLabs/agentctl/internal/flow/worktree"
@@ -292,6 +295,11 @@ func worktreeDoneText(e worktreeEntry, into string, dryRun bool, cleanup []workt
 	t := render.New("worktree done", status, code)
 	t.Field("into", into)
 	worktreeEntryText(t, e)
+	worktreeCleanupText(t, cleanup)
+	return t.String()
+}
+
+func worktreeCleanupText(t *render.Text, cleanup []worktree.CleanupResult) {
 	for _, c := range cleanup {
 		state := "ok"
 		switch {
@@ -303,7 +311,6 @@ func worktreeDoneText(e worktreeEntry, into string, dryRun bool, cleanup []workt
 		t.Item("cleanup %s: %s", state, strings.Join(c.Command, " "))
 		t.Field("    error", c.Error)
 	}
-	return t.String()
 }
 
 func worktreeSweepText(entries []worktreeEntry, into string, removable, removed int, stale []staleEntry, stalePruned []string, freed int64, sweepErr string, applied bool, code int) string {
@@ -453,6 +460,180 @@ func triageApplyText(res lessons.TriageResult) string {
 	t.Field("applied", len(res.Applied)).Field("dropped_sections", len(res.DroppedSections))
 	for _, d := range res.Applied {
 		t.Item("%s %s -> %s", d.ID, d.Action, d.File)
+	}
+	return t.String()
+}
+
+func prOpenText(res pr.OpenResult, code int) string {
+	t := render.New("pr open", string(res.Status), code)
+	t.Field("repo", res.Repo).Field("url", res.URL).Field("base", res.Base)
+	if res.Number != 0 {
+		t.Field("pr", res.Number)
+	}
+	t.Field("head", res.Head).Field("head_sha", res.HeadSHA).Field("review_requested", res.ReviewRequested)
+	if s := res.Stack; s != nil {
+		t.Field("stack", fmt.Sprintf("#%d, parent PR #%d, position %d (%s)", s.Number, s.Parent, s.Position, s.Action))
+	}
+	t.Field("next", res.Next).Field("error", res.Error)
+	for _, reason := range res.Reasons {
+		t.Item("refused: %s", reason)
+	}
+	return t.String()
+}
+
+func worktreeNewText(c worktree.Created, refusals []string, code int) string {
+	if code != 0 {
+		t := render.New("worktree new", "refused", code)
+		for _, reason := range refusals {
+			t.Item("refused: %s", reason)
+		}
+		return t.String()
+	}
+	t := render.New("worktree new", "created", code)
+	t.Field("path", c.Path).Field("branch", c.Branch).Field("scratch", c.Scratch)
+	t.Field("base", c.Base).Field("base_sha", c.BaseSHA).Field("owner", c.Owner)
+	for _, dir := range c.Cloned {
+		t.Item("cloned: %s", dir)
+	}
+	for _, skip := range c.Skipped {
+		t.Item("skipped %s: %s", skip.Dir, skip.Reason)
+	}
+	for _, note := range c.Notes {
+		t.Item("%s", note)
+	}
+	return t.String()
+}
+
+func scratchDoneText(e scratchEntry, dryRun bool, cleanup []worktree.CleanupResult, code int) string {
+	status := "removed"
+	switch {
+	case !e.OK:
+		status = "refused"
+	case dryRun:
+		status = "removable (dry run)"
+	}
+	t := render.New("worktree done", status, code)
+	t.Field("path", e.Path).Field("scratch", true).Field("head", e.Head).
+		Field("owner", ownerOrUnknown(e.Owner)).Field("dirty_files", e.DirtyFiles)
+	if e.Removed != nil {
+		t.Field("freed_bytes", e.Removed.FreedBytes).Field("discarded_head", e.Removed.DiscardedHead)
+	}
+	for _, reason := range e.Refusals {
+		t.Item("refused: %s", reason)
+	}
+	worktreeCleanupText(t, cleanup)
+	return t.String()
+}
+
+func branchText(res branchResult, code int) string {
+	status := "reported"
+	switch {
+	case code == branchExitCodes.interrupted:
+		status = "interrupted"
+	case len(res.Refusals) > 0:
+		status = "refused"
+	case code != 0:
+		status = "stopped"
+	case res.Merge != nil:
+		status = "merged"
+	case res.UpToDate:
+		status = "up to date"
+	}
+	t := render.New("branch sync", status, code)
+	t.Field("branch", res.Branch).Field("head", res.Head).Field("base", res.Base).Field("base_sha", res.BaseSHA)
+	t.Field("ahead", res.Ahead).Field("behind", res.Behind).Field("incoming_total", res.IncomingTotal)
+	if m := res.Merge; m != nil {
+		t.Field("merge_commit", m.Commit).Field("fast_forward", m.FastForward)
+		t.Field("merge_in_progress", m.InProgress).Field("merge_aborted", m.Aborted)
+	}
+	t.Field("next", res.Next)
+	for _, reason := range res.Refusals {
+		t.Item("refused: %s", reason)
+	}
+	if m := res.Merge; m != nil {
+		for _, conflict := range m.Conflicts {
+			t.Item("conflict %s: %s", conflict.Path, conflict.Kind)
+		}
+		if m.GitOutput != "" { // "next" refers to it by this name
+			t.Item("git_output:")
+			t.Indent("    ", m.GitOutput)
+		}
+	}
+	for _, commit := range res.Incoming {
+		t.Item("incoming %s %s", commit.SHA, commit.Subject)
+	}
+	for _, path := range res.OverlappingFiles {
+		t.Item("overlap: %s", path)
+	}
+	return t.String()
+}
+
+func gateRunText(res *gate.Result, code int) string {
+	t := render.New("gate", string(res.Status), code)
+	t.Field("project", res.Project).Field("tree", res.Tree).Field("log_dir", res.LogDir)
+	t.Field("tree_changed", res.TreeChanged).Field("error", res.Error)
+	for _, step := range res.Steps {
+		t.Item("%s: %s", step.Name, step.Status)
+		t.Field("    exit", step.Exit).Field("    log", step.Log)
+	}
+	for _, warning := range res.Warnings {
+		t.Item("warning: %s", warning)
+	}
+	return t.String()
+}
+
+func gateCheckText(res *gate.CheckResult, code int) string {
+	t := render.New("gate", string(res.Status), code)
+	t.Field("project", res.Project).Field("tree", res.Tree).Field("receipts", res.Receipts).Field("error", res.Error)
+	for _, step := range res.Steps {
+		t.Item("%s: %s", step.Name, step.Status)
+	}
+	return t.String()
+}
+
+func redcheckText(res redcheck.Result, outDir string, code int) string {
+	t := render.New("redcheck", string(res.Status), code)
+	t.Field("test", res.Test).Field("scope", res.Scope).Field("before", res.Before).Field("after", res.After)
+	t.Field("next", res.Next).Field("error", res.Error).Field("cleanup_error", res.CleanupError).Field("json", resultPath(outDir))
+	for _, phase := range []struct {
+		name string
+		run  *redcheck.TestRun
+	}{{"red", res.Red}, {"green", res.Green}} {
+		if phase.run != nil {
+			t.Item("%s", phase.name)
+			t.Field("    exit", phase.run.Exit).Field("    timed_out", phase.run.TimedOut).Field("    log", phase.run.Log)
+		}
+	}
+	// "next" sends the reader to these lists.
+	for _, src := range res.TestInSource {
+		t.Item("test in source %s: %s", src.Path, strings.Join(src.Reasons, "; "))
+	}
+	for _, path := range res.Reverted {
+		t.Item("reverted: %s", path)
+	}
+	for _, path := range res.Spliced {
+		t.Item("spliced: %s", path)
+	}
+	for _, note := range res.Notes {
+		t.Item("%s", note)
+	}
+	return t.String()
+}
+
+func lockStatusText(locks []namedlock.State, code int) string {
+	t := render.New("lock status", "ok", code)
+	t.Field("locks", len(locks))
+	for _, lock := range locks {
+		state := "free"
+		if lock.Held {
+			state = "held"
+		}
+		t.Item("%s: %s", lock.Name, state)
+		t.Field("    path", lock.LockPath)
+		if h := lock.Holder; h != nil {
+			t.Field("    holder_pid", h.PID).Field("    holder_alive", lock.HolderAlive).
+				Field("    since", h.Since).Field("    dir", h.Dir).Field("    cmd", h.Cmd)
+		}
 	}
 	return t.String()
 }

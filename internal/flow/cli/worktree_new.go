@@ -33,6 +33,7 @@ func runWorktreeNew(ctx context.Context, args []string, stdout, stderr io.Writer
 	fs.BoolVar(&scratch, "scratch", false, "")
 	fs.Var(&clones, "clone-dir", "")
 	fs.StringVar(&ownerFlag, "owner", "", "")
+	format := formatFlag(fs)
 	pos, err := parseInterleaved(fs, args)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -71,7 +72,7 @@ func runWorktreeNew(ctx context.Context, args []string, stdout, stderr io.Writer
 			out, _ := json.MarshalIndent(struct {
 				Refusals []string `json:"refusals"`
 			}{refused.Reasons}, "", "  ")
-			_, _ = stdout.Write(append(out, '\n'))
+			emit(stdout, *format, append(out, '\n'), func() string { return worktreeNewText(c, refused.Reasons, 2) })
 			for _, r := range refused.Reasons {
 				fmt.Fprintf(stderr, "agentflow worktree new: refused: %s\n", r)
 			}
@@ -80,13 +81,13 @@ func runWorktreeNew(ctx context.Context, args []string, stdout, stderr io.Writer
 		return fail(3, "%v", err)
 	}
 	out, _ := json.MarshalIndent(c, "", "  ")
-	_, _ = stdout.Write(append(out, '\n'))
+	emit(stdout, *format, append(out, '\n'), func() string { return worktreeNewText(c, nil, 0) })
 	return 0
 }
 
 // scratchDone is `worktree done` on a scratch worktree: no merged or clean
 // checks, but the marker and unused checks, re-run right before removal.
-func scratchDone(ctx context.Context, env worktree.Env, repo string, w worktree.Worktree, dryRun, noClean bool, cleanupTimeout time.Duration, stdout, stderr io.Writer) int {
+func scratchDone(ctx context.Context, env worktree.Env, repo string, w worktree.Worktree, dryRun, noClean bool, cleanupTimeout time.Duration, format outputFormat, stdout, stderr io.Writer) int {
 	now := time.Now()
 	c, err := worktree.InspectScratch(ctx, env, repo, w, now, 0)
 	if err != nil {
@@ -117,12 +118,12 @@ func scratchDone(ctx context.Context, env worktree.Env, repo string, w worktree.
 		DryRun  bool                     `json:"dry_run,omitempty"`
 		Cleanup []worktree.CleanupResult `json:"cleanup,omitempty"`
 	}{e, dryRun, cleanup}, "", "  ")
-	_, _ = stdout.Write(append(out, '\n'))
 	if !e.OK {
-		for _, r := range e.Refusals {
-			fmt.Fprintf(stderr, "agentflow worktree done: refused: %s\n", r)
-		}
 		code = 2
+	}
+	emit(stdout, format, append(out, '\n'), func() string { return scratchDoneText(e, dryRun, cleanup, code) })
+	for _, r := range e.Refusals {
+		fmt.Fprintf(stderr, "agentflow worktree done: refused: %s\n", r)
 	}
 	return code
 }

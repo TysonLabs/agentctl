@@ -4,10 +4,13 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 	"testing"
 
 	"github.com/TysonLabs/agentctl/internal/flow/agent"
+	"github.com/TysonLabs/agentctl/internal/flow/branch"
 	"github.com/TysonLabs/agentctl/internal/flow/coderabbit"
 	"github.com/TysonLabs/agentctl/internal/flow/lessons"
 	"github.com/TysonLabs/agentctl/internal/flow/pr"
@@ -15,39 +18,146 @@ import (
 	"github.com/TysonLabs/agentctl/internal/flow/worktree"
 )
 
-// Every command that prints a JSON result takes --format; an unknown value
-// is a usage error (exit 1) before anything runs.
+// Discover commands from the public help instead of maintaining a second
+// command list. Each command that produces its own JSON result needs the
+// shared flag, including newly documented commands.
 func TestFormatFlagOnEverySubcommand(t *testing.T) {
-	t.Setenv("AGENTFLOW_GH", "/nonexistent/gh")
-	t.Setenv("AGENTFLOW_LESSONS_DIR", t.TempDir())
-	cmds := [][]string{
-		{"codex", "--prompt", "p"},
-		{"claude", "--prompt", "p"},
-		{"coderabbit"},
-		{"ship", "verify", "x.prod", "--sha", "abc1234"},
-		{"ship", "announce", "x.prod"},
-		{"pr", "wait", "7"},
-		{"pr", "reply", "PRRT_x", "--keep", "r"},
-		{"pr", "merge", "7"},
-		{"pr", "thread", "PRRT_x"},
-		{"worktree", "done", "b"},
-		{"worktree", "sweep"},
-		{"lessons", "bump", "--used", "l1"},
-		{"lessons", "retire"},
-		{"lessons", "stats"},
-	}
-	for _, c := range cmds {
-		for _, bad := range [][]string{{"--format", "yaml"}, {"--format=TEXT"}, {"--format", ""}} {
-			args := append(append([]string{}, c...), bad...)
-			code, out, errOut := run(t, args...)
-			if code != 1 || out != "" || !strings.Contains(errOut, "must be json or text") {
-				t.Errorf("%v: exit %d stdout %q stderr %q; want 1 and a --format usage error", args, code, out, errOut)
+	usageLine := regexp.MustCompile(`(?m)^ *agentflow ([a-z][a-z0-9-]*)(?: ([a-z][a-z0-9-]*))?(?:[ \n]|$)`)
+	commands := map[string]bool{}
+	_, rootHelp, _ := run(t, "--help")
+	for _, match := range usageLine.FindAllStringSubmatch(rootHelp, -1) {
+		root, sub := match[1], match[2]
+		if sub != "" {
+			commands[root+" "+sub] = true
+		}
+		if _, seen := commands[root]; seen || root == "version" {
+			continue
+		}
+		code, help, stderr := run(t, root, "--help")
+		if code != 0 {
+			t.Fatalf("%s --help: exit %d, stderr %q", root, code, stderr)
+		}
+		leaf := true
+		for _, child := range usageLine.FindAllStringSubmatch(help, -1) {
+			if child[1] == root && child[2] != "" {
+				commands[root+" "+child[2]] = true
+				leaf = false
 			}
 		}
+		commands[root] = leaf
 	}
-	// brief prints Markdown, not a JSON result: it has no --format.
-	if code, _, errOut := run(t, "lessons", "brief", "--topics", "x", "--format", "text"); code != 1 || !strings.Contains(errOut, "not defined") {
-		t.Errorf("lessons brief --format: exit %d %q", code, errOut)
+
+	var paths []string
+	for path, leaf := range commands {
+		if leaf {
+			paths = append(paths, path)
+		}
+	}
+	sort.Strings(paths)
+	for _, path := range paths {
+		t.Run(path, func(t *testing.T) {
+			args := strings.Fields(path)
+			// These commands print Markdown or forward a child's streams.
+			nonJSON := path == "lessons brief" || path == "lock run"
+			wantError := "must be json or text"
+			if nonJSON {
+				wantError = "not defined"
+			} else {
+				code, help, stderr := run(t, append(args, "--help")...)
+				if code != 0 || !strings.Contains(help, "--format json|text") {
+					t.Errorf("--help: exit %d, missing --format json|text; stderr %q", code, stderr)
+				}
+			}
+			for _, bad := range []string{"--format=yaml", "--format=TEXT", "--format="} {
+				code, out, stderr := run(t, append(args, bad)...)
+				if code != 1 || out != "" || !strings.Contains(stderr, wantError) {
+					t.Errorf("%s: exit %d stdout %q stderr %q; want usage error %q", bad, code, out, stderr, wantError)
+				}
+			}
+		})
+	}
+}
+
+// "next" tells the reader to look at the reverted and test-in-source files,
+// so the text must name them.
+func TestRedcheckTextNamesFiles(t *testing.T) {
+	f := newSyncFixture(t, "main")
+	writeFile(t, f.repo, "a.txt", "changed\n")
+	args := []string{"redcheck", "--test", "true", "--uncommitted", "--dir", f.repo, "--format", "text", "--out", t.TempDir()}
+	code, out, stderr := run(t, args...)
+	if code != 2 || !strings.Contains(out, "\n- reverted: a.txt\n") {
+		t.Errorf("not red: exit %d, stdout %q, stderr %q", code, out, stderr)
+	}
+	writeFile(t, f.repo, "calc.py", "def test_calc():\n    pass\n")
+	code, out, stderr = run(t, args...)
+	if code != 3 || !strings.Contains(out, "\n- test in source calc.py: ") {
+		t.Errorf("inconclusive: exit %d, stdout %q, stderr %q", code, out, stderr)
+	}
+}
+
+// A refusal by git itself carries refusals and a merge result: every field
+// still comes before the lists, and git's output is labelled.
+func TestBranchTextFieldsBeforeLists(t *testing.T) {
+	out := branchText(branchResult{
+		Merge:    &branch.MergeResult{Outcome: branch.Overwrite, GitOutput: "would be overwritten:\n\tnew.txt"},
+		Refusals: []string{"the merge would overwrite untracked files"},
+		Next:     "move the files git names in git_output",
+	}, 2)
+	fields, lists, ok := strings.Cut(out, "\n- ")
+	if !ok || !strings.Contains(fields, "\nmerge_in_progress: false") || !strings.Contains(fields, "\nnext: ") {
+		t.Errorf("fields are not all before the lists:\n%s", out)
+	}
+	if !strings.Contains(lists, "\n- git_output:\n    would be overwritten:\n    \tnew.txt\n") {
+		t.Errorf("git output is not labelled:\n%s", out)
+	}
+}
+
+func TestFormatResultsForIssue61(t *testing.T) {
+	f := newSyncFixture(t, "main")
+	writeFile(t, f.repo, "a.txt", "change for redcheck\n")
+	t.Setenv("AGENTFLOW_GH", filepath.Join(t.TempDir(), "missing-gh"))
+	repo, cfg := gateRepo(t, "[[p.gate.steps]]\nname = \"check\"\nrun = \"false\"\n")
+	for _, tc := range []struct {
+		args   []string
+		code   int
+		header string
+		field  string
+		stable bool // no elapsed times or fresh log paths in the JSON
+	}{
+		{[]string{"branch", "sync", "--dir", f.repo}, 0, "branch sync: up to date (exit 0)", "behind: 0", true},
+		{[]string{"lock", "status", "--name", "issue-61-fixture"}, 0, "lock status: ok (exit 0)", "- issue-61-fixture: free", true},
+		{[]string{"pr", "open", "--title", "t", "--body", "b", "--dir", f.repo}, 3, "pr open: error (exit 3)", "error:", false},
+		{[]string{"gate", "--check", "--dir", repo, "--config", cfg}, 2, "gate: missing (exit 2)", "- check: missing", true},
+		{[]string{"gate", "--force", "--dir", repo, "--config", cfg}, 2, "gate: failed (exit 2)", "- check: failed", false},
+		{[]string{"redcheck", "--test", "true", "--uncommitted", "--dir", f.repo, "--out", t.TempDir()}, 2, "redcheck: not_red (exit 2)", "- red", false},
+		{[]string{"worktree", "new", "feat/x", "--repo", f.repo}, 2, "worktree new: refused (exit 2)", "already exists", true},
+	} {
+		t.Run(tc.header, func(t *testing.T) {
+			// Run gate --check before gate --force writes a receipt for the step.
+			code, plain, stderr := run(t, tc.args...)
+			codeJSON, asJSON, _ := run(t, append(tc.args, "--format", "json")...)
+			codeText, asText, textStderr := run(t, append(tc.args, "--format", "text")...)
+			if code != tc.code || code != codeJSON || code != codeText {
+				t.Fatalf("exits %d, %d, %d; want %d; stderr %q / %q", code, codeJSON, codeText, tc.code, stderr, textStderr)
+			}
+			if !json.Valid([]byte(plain)) || !json.Valid([]byte(asJSON)) || tc.stable && plain != asJSON {
+				t.Errorf("default and explicit JSON:\n%s\n%s", plain, asJSON)
+			}
+			if !strings.HasPrefix(asText, tc.header+"\n") || !strings.Contains(asText, tc.field) {
+				t.Errorf("text: %q, want header %q and field %q", asText, tc.header, tc.field)
+			}
+			if tc.args[0] == "redcheck" {
+				saved, err := os.ReadFile(filepath.Join(tc.args[len(tc.args)-1], "result.json"))
+				if err != nil || !json.Valid(saved) || !strings.Contains(string(saved), `"status": "not_red"`) {
+					t.Errorf("saved redcheck JSON: %s (%v)", saved, err)
+				}
+			}
+		})
+	}
+	code, out, stderr := run(t, "worktree", "new", "feat/text", "--repo", f.repo, "--format", "text")
+	if code != 0 || !strings.HasPrefix(out, "worktree new: created (exit 0)\n") ||
+		!strings.Contains(out, "\nbranch: feat/text\n") {
+		t.Errorf("new worktree text: exit %d, stdout %q, stderr %q", code, out, stderr)
 	}
 }
 
