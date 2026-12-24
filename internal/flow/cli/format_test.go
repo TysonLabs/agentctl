@@ -15,7 +15,7 @@ import (
 	"github.com/TysonLabs/agentctl/internal/flow/worktree"
 )
 
-// Every command that prints a JSON result takes --format; an unknown value
+// For commands that support --format, an unknown value
 // is a usage error (exit 1) before anything runs.
 func TestFormatFlagOnEverySubcommand(t *testing.T) {
 	t.Setenv("AGENTFLOW_GH", "/nonexistent/gh")

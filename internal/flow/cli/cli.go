@@ -76,7 +76,9 @@ Usage:
                                                (see: agentflow lock --help)
   agentflow version                           print agentflow's own version
 
-Output: every command that prints a JSON result also takes --format json|text.
+Output: check command help for --format json|text support.
+For example, pr wait supports it, while pr open, worktree new, and redcheck
+print JSON results with no format flag.
 json (the default) is the stable API. text is a short summary for reading:
 "<command>: <status> (exit N)", then one "key: value" per line, then lists as
 "- ..." lines. Exit codes are the same in both formats, and a command that

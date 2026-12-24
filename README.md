@@ -264,9 +264,9 @@ test keeps the two apart. Each agentflow command does one job and reports a JSON
 and an exit code. It is a set of tools, not a harness: the workflow itself stays in prose,
 in [AGENTS.md](AGENTS.md).
 
-**Output.** JSON on stdout is the stable API. Every command that prints a JSON result also
-takes `--format json|text`; `text` is a short summary to read instead of parsing JSON with a
-script:
+**Output.** JSON on stdout is the stable API. Check command help for `--format json|text`
+support. Commands such as `pr open`, `worktree new`, and `redcheck` print JSON results
+with no format flag. For commands that support the flag, `text` prints a short summary.
 
 ```text
 $ agentflow pr wait 42 --format text

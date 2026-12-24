@@ -39,8 +39,7 @@ background; it exits when there is something to do.
   --bodies           add each open thread's full first comment ("body") and
                      its reply count ("replies"); text mode prints the bodies
                      indented under each thread
-  --format json|text JSON result (default) or a text summary (every pr
-                     subcommand takes it)
+  --format json|text JSON result (default) or a text summary
 
 "Reviewed" means CodeRabbit's summary comment covers the head commit and no
 review is in progress. An older round's review, the "CodeRabbit" commit
