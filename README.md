@@ -1259,6 +1259,47 @@ to copy.
 Exit codes: 0 done or in sync · 1 error · 2 conflicts, nothing written · 10 `plan` has changes,
 or `status` found drift. agentsetup is for a person: keep it off agent allowlists.
 
+## agentbrain (companion binary): what agents discovered, for the next agent
+
+```sh
+go install github.com/TysonLabs/agentctl/cmd/agentbrain@latest
+agentbrain recall --task "retry the cash webhook" --path internal/webhook/cash.go
+agentbrain feedback 4f1c09ab22de --used 12 --irrelevant 31,44
+agentbrain learn --kind lesson --title "..." --body "..." --advice "..." --evidence pr:62
+agentbrain confirm 12 --evidence commit:39b0efb
+```
+
+It holds two kinds of entry: a **lesson** (a mistake, and the check that avoids it) and a
+**fact** (how something really behaves, with the files that prove it).
+
+- **Discovered, never collected.** Every entry needs evidence: a commit, a pull request, a command
+  that failed and its fix, or a person's correction. There is no scan and no bulk summary.
+- **Few and relevant.** `recall` prints at most 5 entries (`--limit`). An entry needs two words in
+  common with the task or the paths, or one of the files in hand. Rare words weigh more. No model
+  and no network are involved.
+- **Reach is earned.** A lesson stays in its repository until a second one confirms it. A fact is
+  shown only in the repositories it names.
+- **It forgets.** `feedback` says which entries helped. After 10 "irrelevant" verdicts in a row, or 2
+  "wrong" ones, an entry is archived. `confirm` brings it back.
+- **It notices change.** When a file that an entry depends on has changed, `recall` lists it under
+  `recheck`.
+- **It refuses private text**: tokens, passwords, keys, email addresses, social security and card
+  numbers. This catches common forms only, so agents must still leave out customer data and
+  anything a connector returned.
+
+The database is one SQLite file, `~/.local/state/agentbrain/brain.db` (`$AGENTBRAIN_DB` or
+`--db` changes it). Do not put it in a synced folder: syncing a live database can corrupt it. Back
+it up with `agentbrain export --out FILE`, which is safe to sync, and load that into an empty
+database with `agentbrain restore FILE`. `agentbrain stats` shows whether the entries help.
+
+`agentbrain import-lessons --dir DIR` copies the active lessons of an
+[`agentflow lessons`](#agentflow-lessons-feed-past-review-findings-back-into-the-next-review) folder once, with their counts. It does not
+change the folder, and `agentflow` does not read agentbrain yet.
+
+In a sandbox that cannot write the database, `recall` still answers but records nothing.
+
+Exit codes: 0 ok · 1 error · 2 refused, nothing saved · 3 `learn` found similar entries.
+
 ## Non-goals
 
 Color/TTY niceties, retries, response caching, `--json` listing output, shell completions,
