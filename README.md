@@ -58,8 +58,11 @@ go install github.com/TysonLabs/agentctl@latest github.com/TysonLabs/agentctl/cm
 They go into `$(go env GOBIN)`, or `$(go env GOPATH)/bin` if that is empty (usually `~/go/bin`).
 Make sure that folder is on your `PATH`. To update, run the same command again.
 
-The `agentflow pr` commands also need the [GitHub CLI](https://cli.github.com), signed in with
-`gh auth login`.
+To ship code with `agentflow`, you also need these, each signed in:
+
+- The [GitHub CLI](https://cli.github.com) (`gh auth login`), for the `pr` commands.
+- [Codex](https://github.com/openai/codex) (`codex login`), to review what Claude writes.
+- Claude Code, to review what Codex writes.
 
 ### Set up with Claude
 
@@ -78,7 +81,8 @@ Paste this into Claude Code:
    - Run `agentcfg ui` and add each service (name, env, base URL) with its `/agent` token.
      **Do not run agentcfg or handle tokens yourself:** tokens must never pass through the
      conversation.
-   - Install the GitHub CLI and run `gh auth login`, if they will ship code with `agentflow pr`.
+   - Install and sign in to the GitHub CLI and Codex, if they will ship code with `agentflow`.
+     Check afterwards that `gh auth status` and `codex login status` succeed.
    - Add the permissions below. **Do not open their settings file yourself:** it can hold
      credentials.
 3. Run `agentctl ls` and confirm every service the user expects shows `wired`.
@@ -305,7 +309,7 @@ output scrubbing, host+path-pinned redirects, timeouts, and a response size cap.
   It is read-only (GET, /agent, registered hosts), so it is always safe to run.
   - `agentctl ls`: the services you can query; only "wired" ones are callable.
   - `agentctl endpoints <svc.env>`: what a service exposes. Start here.
-  - `agentctl get <svc.env> <path>`: one read, JSON on stdout.
+  - `agentctl get <svc.env> <path>`: one read; the response on stdout, usually JSON.
   - `agentctl logs <svc.env> --q <text> --since 30m`: readable log lines; no parsing script.
   - `agentctl status`: fleet health (0 ok, 2 HTTP errors, 3 unreachable).
 - Waiting on something: run it with `run_in_background` and keep working; never a
@@ -316,7 +320,8 @@ output scrubbing, host+path-pinned redirects, timeouts, and a response size cap.
     If Codex wrote it: `agentflow claude` with the same flags. Trust the exit code and the
     JSON's `findings`, then audit each fix.
   - `agentflow pr wait <pr>` (background): exit 0 or 10 means CodeRabbit reviewed the PR head
-    (10: threads are open). For any other exit, do what the JSON's `next` says.
+    (10: threads are open). For any other exit, do what the JSON's `next` says, or read
+    the error on stderr if there is none.
   - `agentflow ship verify <svc.env> --sha <merge-sha> > verify.json` (background): exit 0 means
     the deploy is live. Never say "deployed" without it.
   - `agentflow ship announce <svc.env> --verified verify.json --title "..." --body-file notes.md`:
