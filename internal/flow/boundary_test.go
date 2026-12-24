@@ -1,4 +1,4 @@
-// Package flow holds agentflow's commands. This test keeps the three binaries
+// Package flow holds agentflow's commands. This test keeps the binaries
 // apart: agentctl must stay a read-only HTTP client, so none of its packages
 // may import agentflow or agentcfg code (agentcfg writes the registry and the
 // Keychain); agentflow must not reach into agentctl's HTTP client or
@@ -21,10 +21,10 @@ const module = "github.com/TysonLabs/agentctl"
 
 func TestImportBoundary(t *testing.T) {
 	root := filepath.Join("..", "..")
-	for _, violation := range boundaryViolations(t, root, ".", []string{"internal/flow", "internal/cfg", "cmd"}) {
+	for _, violation := range boundaryViolations(t, root, ".", []string{"internal/flow", "internal/cfg", "internal/setup", "cmd"}) {
 		t.Errorf("agentctl %s", violation)
 	}
-	flowBanned := []string{"internal/client", "internal/registry", "internal/cli", "internal/cfg"}
+	flowBanned := []string{"internal/client", "internal/registry", "internal/cli", "internal/cfg", "internal/setup"}
 	entries := []string{"cmd/agentflow"}
 	err := filepath.WalkDir(filepath.Join(root, "internal", "flow"), func(path string, de os.DirEntry, err error) error {
 		if err != nil || !de.IsDir() {
@@ -39,6 +39,10 @@ func TestImportBoundary(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	// agentsetup writes into the harnesses' folders and needs no credentials.
+	for _, violation := range boundaryViolations(t, root, "cmd/agentsetup", []string{"internal/client", "internal/registry", "internal/keychain", "internal/cli", "internal/cfg", "internal/flow"}) {
+		t.Errorf("agentsetup %s", violation)
 	}
 	reported := map[string]bool{}
 	for _, entry := range entries {
