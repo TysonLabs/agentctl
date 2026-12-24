@@ -24,7 +24,7 @@ func TestImportBoundary(t *testing.T) {
 	for _, violation := range boundaryViolations(t, root, ".", []string{"internal/flow", "internal/cfg", "internal/setup", "internal/brain", "cmd"}) {
 		t.Errorf("agentctl %s", violation)
 	}
-	flowBanned := []string{"internal/client", "internal/registry", "internal/cli", "internal/cfg", "internal/setup", "internal/brain"}
+	flowBanned := []string{"internal/client", "internal/registry", "internal/cli", "internal/cfg", "internal/setup", "internal/brain/cli"}
 	entries := []string{"cmd/agentflow"}
 	err := filepath.WalkDir(filepath.Join(root, "internal", "flow"), func(path string, de os.DirEntry, err error) error {
 		if err != nil || !de.IsDir() {
@@ -44,8 +44,8 @@ func TestImportBoundary(t *testing.T) {
 	for _, violation := range boundaryViolations(t, root, "cmd/agentsetup", []string{"internal/client", "internal/registry", "internal/keychain", "internal/cli", "internal/cfg", "internal/flow"}) {
 		t.Errorf("agentsetup %s", violation)
 	}
-	// agentbrain needs no credentials and no network. From agentflow it uses
-	// only the lessons parser, for the one-time import.
+	// agentbrain needs no credentials and no network. agentflow uses its store;
+	// from agentflow it uses only the text renderer.
 	for _, violation := range boundaryViolations(t, root, "cmd/agentbrain", []string{"internal/client", "internal/registry", "internal/keychain", "internal/cli", "internal/cfg", "internal/setup", "internal/flow/cli", "internal/flow/agent", "internal/flow/pr", "internal/flow/ship"}) {
 		t.Errorf("agentbrain %s", violation)
 	}

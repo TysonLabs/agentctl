@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"flag"
 	"fmt"
 	"io"
@@ -12,7 +13,6 @@ import (
 	"github.com/TysonLabs/agentctl/internal/flow/agent"
 	"github.com/TysonLabs/agentctl/internal/flow/coderabbit"
 	"github.com/TysonLabs/agentctl/internal/flow/gate"
-	"github.com/TysonLabs/agentctl/internal/flow/lessons"
 	"github.com/TysonLabs/agentctl/internal/flow/namedlock"
 	"github.com/TysonLabs/agentctl/internal/flow/pr"
 	"github.com/TysonLabs/agentctl/internal/flow/redcheck"
@@ -76,6 +76,9 @@ func agentText(name string, res agent.Result, code int, outDir string) string {
 		t.Field("tokens", fmt.Sprintf("input %d (cached %d), output %d", res.Usage.InputTokens, res.Usage.CachedInputTokens, res.Usage.OutputTokens))
 	}
 	t.Field("cost_usd", res.CostUSD).Field("error", res.Error)
+	if n := res.Notes; n != nil {
+		t.Field("notes", fmt.Sprintf("%d shown, %d used, %d wrong (recall %s)", len(n.Shown), len(n.Used), len(n.Wrong), cmp.Or(n.RecallID, "not recorded")))
+	}
 	t.Field("stderr", res.Stderr).Field("json", resultPath(outDir))
 	return t.String()
 }
@@ -370,98 +373,11 @@ func worktreeAdoptText(a worktree.Adopted, refusals []string, code int) string {
 	return t.String()
 }
 
-func bumpText(changes []lessons.Change) string {
-	t := render.New("lessons bump", "ok", lessonsExitCodes.ok)
-	t.Field("changes", len(changes))
-	for _, c := range changes {
-		t.Item("%s %s %d -> %d (%s)", c.ID, c.Field, c.From, c.To, c.File)
-	}
-	return t.String()
-}
-
-func retireText(cands []lessons.Candidate, applied bool) string {
-	t := render.New("lessons retire", "ok", lessonsExitCodes.ok)
-	t.Field("applied", applied).Field("candidates", len(cands))
-	for _, c := range cands {
-		linked := ""
-		if c.Linked {
-			linked = " [kept: linked from principles]"
-		}
-		t.Item("%s %s: %s (%s)%s", c.ID, c.Title, c.Reason, c.File, linked)
-	}
-	return t.String()
-}
-
-func statsText(s lessons.Stats) string {
-	t := render.New("lessons stats", "ok", lessonsExitCodes.ok)
-	t.Field("lessons", s.Lessons).Field("inbox", s.Inbox).Field("archived", s.Archived)
-	t.Field("used_zero", s.UsedZero).Field("misled_nonzero", s.MisledAny)
-	t.Field("retire_candidates", s.RetireCandidates).Field("retire_kept_linked", s.RetireLinked)
-	t.Field("false_positives", s.FalsePositives)
-	return t.String()
-}
-
 func resultPath(outDir string) string {
 	if outDir == "" {
 		return ""
 	}
 	return filepath.Join(outDir, "result.json")
-}
-
-func matchItems(t *render.Text, ms []lessons.Match) {
-	for _, m := range ms {
-		t.Item("%s %.2f %s (%s)", m.ID, m.Score, m.Title, m.File)
-	}
-}
-
-func addText(res lessons.AddResult, code int) string {
-	status := "ok"
-	if code == lessonsExitCodes.duplicate {
-		status = "duplicate"
-	}
-	t := render.New("lessons add", status, code)
-	t.Field("id", res.ID).Field("file", res.File).Field("section", res.Section).
-		Field("written", res.Written).Field("next_free_id", res.NextFreeID).Field("duplicates", len(res.Duplicates))
-	matchItems(t, res.Duplicates)
-	return t.String()
-}
-
-func seenText(res lessons.SeenResult) string {
-	t := render.New("lessons seen", "ok", lessonsExitCodes.ok)
-	t.Field("id", res.ID).Field("file", res.File)
-	if res.Used != nil {
-		t.Field("used", fmt.Sprintf("%d -> %d", res.Used.From, res.Used.To))
-	}
-	if res.Revived != "" {
-		t.Field("revived_from", res.Revived)
-	}
-	t.Item("%s", res.Line)
-	return t.String()
-}
-
-func searchText(q string, res []lessons.Match) string {
-	t := render.New("lessons search", "ok", lessonsExitCodes.ok)
-	t.Field("query", q).Field("results", len(res))
-	matchItems(t, res)
-	return t.String()
-}
-
-func triageText(rep lessons.TriageReport) string {
-	t := render.New("lessons triage", "ok", lessonsExitCodes.ok)
-	t.Field("next_free_id", rep.NextFreeID).Field("items", len(rep.Items))
-	for _, it := range rep.Items {
-		t.Item("%s -> %s: %s (duplicates: %d)", it.ID, it.Suggested, it.Title, len(it.Duplicates))
-	}
-	return t.String()
-}
-
-func triageApplyText(res lessons.TriageResult) string {
-	t := render.New("lessons triage --apply", "ok", lessonsExitCodes.ok)
-	t.Field("applied", len(res.Applied)).Field("dropped_sections", len(res.DroppedSections))
-	for _, d := range res.Applied {
-		t.Item("%s %s -> %s", d.ID, d.Action, d.File)
-	}
-	return t.String()
 }
 
 func prOpenText(res pr.OpenResult, code int) string {

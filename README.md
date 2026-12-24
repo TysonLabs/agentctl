@@ -393,7 +393,8 @@ brief, and the prompt is assembled in this order:
 1. the protocol: the reviewer's role and rules;
 2. your brief (optional when a scope is set);
 3. the output format;
-4. the learned-checks section, with `--lessons`;
+4. up to 5 earlier notes from [agentbrain](#agentbrain-companion-binary-what-agents-discovered-for-the-next-agent),
+   if any fit;
 5. the scoped diff.
 
 `--max-prompt-bytes` counts all of it.
@@ -431,8 +432,8 @@ TEST: the test that fails without the fix
 - what was left, and why (or "None."); an unreachable problem as "unreachable: …"
 ```
 
-Severity is `Blocker`, `Major` or `Minor`. With `--lessons`, a learned-check finding ends
-its heading with `[learned l<id>]`. A clean review writes `None.` under `## Findings`.
+Severity is `Blocker`, `Major` or `Minor`. A finding that an earlier note led to ends its
+heading with `[learned <id>]`. A clean review writes `None.` under `## Findings`.
 agentflow parses `final.md` into the JSON result:
 `"protocol": "fix"` and `"findings": [{"id", "severity", "file", "line", "learned", "why",
 "fix", "test"}]`. `[]` means no findings. If the message does not follow the format,
@@ -442,6 +443,14 @@ gaps, fields must come in the order WHY, FIX, TEST, and the list must end at
 `## Not fixed`, so a cut-off answer does not parse. A failed run also has `findings: null`.
 Parsing never changes the status or the exit code. Without `--protocol`, neither key
 appears.
+
+**Earlier notes.** A protocol review asks agentbrain which lessons and facts fit the brief and
+the changed files. The reviewer does its open review first, checks the diff against those notes,
+and ends with a verdict on each: `used`, `ok` (it applies, and the change respects it),
+`irrelevant` or `wrong`. agentflow records the verdicts, so notes that never help stop appearing.
+The JSON has them under `"notes"`, with the `recall_id`. If a note misled the reviewer, say so:
+`agentbrain feedback <recall_id> --wrong <id>`. Without a database there are no notes, and a
+database problem is a warning, never a failed review. `--no-recall` leaves the notes out.
 
 ### `agentflow coderabbit`: run the CodeRabbit CLI's local review safely
 
@@ -1008,92 +1017,6 @@ JSON on stdout (`merge` holds `commit`, `fast_forward`, `conflicts`, `in_progres
 Exit codes: 0 up to date, merged cleanly, or report only · 1 usage · 2 refused or the
 merge stopped · 3 git error · 130 interrupted (an interrupt never kills a merge midway).
 
-### `agentflow lessons`: feed past review findings back into the next review
-
-```sh
-export AGENTFLOW_LESSONS_DIR=~/notes/review-lessons   # or --lessons-dir on each call
-agentflow codex --base main --prompt-file brief.md --write --lessons concurrency,database
-agentflow lessons brief --topics concurrency --repo myrepo   # print the section only
-agentflow lessons bump --used l12,l40 --misled l7 --fp-seen fp3
-agentflow lessons search lock check write                     # find a lesson before writing one
-agentflow lessons add --repo myrepo --ref "#123" --topics concurrency \
-  --title "..." --what "..." --why "..." --avoid "..."       # new Inbox lesson; prints duplicates
-agentflow lessons seen l12 --repo myrepo --ref "#123" --note "..."   # Also seen line + Used +1
-agentflow lessons triage                  # Inbox with duplicates and a suggested file
-agentflow lessons triage --apply plan.json
-agentflow lessons retire                  # list; --apply moves them to Archive.md
-agentflow lessons stats
-```
-
-A reviewer that never hears about last month's defects finds them again, or misses
-them. `agentflow` reads a folder of lessons kept as Markdown (an Obsidian folder works):
-one file per topic, each lesson a `### title` block with a tag line
-(`#cr/<topic> · <repo> · <date> ^l<id>`), an `Avoid by:` bullet, `Used:` and an optional
-`Misled:` counter. `Inbox.md` (new lessons), `Archive.md` and
-`Reviewer False Positives.md` (`#fp/<topic>` and `^fp<id>` entries with `Why it's wrong`,
-`Tell` and `Seen`) are special. The package doc in `internal/flow/lessons` has the format.
-
-- **`--lessons TOPICS`** on `codex` and `claude` appends a "learned checks" section
-  between your brief and the diff: the top 8 lessons for those topics, ranked by
-  `Used − 2×Misled`, then a repo match (default: `--dir`'s origin name), then recency.
-  The reviewer does its open review first, then checks the diff against each lesson
-  and tags those findings `[learned l<id>]`. The section also lists the most-seen
-  reviewer false positives, which the reviewer reports only with a concrete failing
-  scenario. It needs a prompt for codex, since `codex exec review` takes no extra
-  instructions. The prompt-size cap counts the section.
-- **`bump`** is the only safe way to change counters: it locks the folder, changes all
-  ids or none (exit 2 names any id it could not find), and writes each file atomically.
-- **`search`** ranks lessons by word overlap with the terms: a word in the title counts
-  most, then in `Avoid by`, then in `What went wrong` or an `Also seen:` line, and rare
-  words count more than common ones. It is lexical and deterministic, not semantic, so
-  try a second wording before you conclude a habit is new.
-- **`add`** writes a lesson to `Inbox.md`. It takes the id from the Inbox's
-  `Next free id: l<N>` line and raises that line, both under the folder lock, so two
-  sessions never get the same id (if the counter is behind an id already in the folder,
-  it skips past it and says so in `counter_was`). The lesson goes to the top of the
-  section `## <date>, <repo> (<ref>)`, which is created newest first when absent, with
-  `Used: 0`. Topics must already be in use (`--new-topic` allows a new one), and
-  `--principle` must be a `## <name>` heading in the principles file. The JSON lists
-  candidate duplicates (search score at or above `--dup-threshold`, 0.35, archive
-  included). Read them: if one records the same habit, use `seen` on it instead.
-  `--if-no-duplicate` writes nothing and exits 3 when there is a candidate; `--dry-run`
-  writes nothing and prints the block.
-- **`seen ID`** adds `- **Also seen:** <date>, <repo> (<ref>): <note>` after the
-  lesson's last `Also seen:` line (or before its counters) and raises `Used` by one
-  (`--no-bump`: not), in one write. An archived lesson needs `--revive`, which moves it
-  back to the end of the topic file its `Retired:` line names and drops that line.
-- **`triage`** lists every Inbox lesson with its candidate duplicates and a suggested
-  topic file (the file holding most lessons with its first topic). Triage needs
-  judgment, so you (or your agent) write the plan, and `triage --apply plan.json`
-  carries it out, all or nothing:
-
-  ```json
-  [{"id": "l937", "action": "move", "file": "Concurrency.md"},
-   {"id": "l938", "action": "merge", "target": "l12", "note": "same race in the dialer"}]
-  ```
-
-  `move` appends the lesson to the end of the topic file (which must exist). `merge`
-  adds an `Also seen:` line to the target (the note defaults to the lesson's title; the
-  ref and date come from its Inbox section and tag line unless the step gives `ref` or
-  `date`), adds 1 plus the merged lesson's `Used` to the target's `Used`, and drops the
-  Inbox lesson. Sections the plan empties are removed; the Inbox header and its counter
-  stay. A plan that would leave an id in two files is refused. Lesson text is never
-  rewritten.
-- **`retire`** finds topic-file lessons with `Used 0` and no activity (date or
-  `Also seen:`) for `--days` (90), or with `Misled > Used`. `--apply` moves them to
-  `Archive.md` with a `Retired:` line, writing the archive first so an interrupted run
-  never loses a lesson. Lessons that `Code Review Principles.md` links (`#^l<id>`) stay.
-
-Every command that writes takes the folder lock, checks the whole request first, and
-then writes each changed file atomically; bytes outside the lines it changes stay as
-they were. When a command changes two files, the file that receives a lesson is written
-before the one it leaves, so an interrupted run can leave a lesson in both, never in
-neither.
-
-A missing folder, a folder with no lessons and an unknown topic are errors, never an
-empty section. Exit codes: 0 ok · 1 usage or precondition · 2 an id was not found
-(nothing written) · 3 `add --if-no-duplicate` found a candidate (nothing written).
-
 ### `agentflow redcheck`: prove a fix's new test fails without the fix
 
 ```sh
@@ -1281,7 +1204,8 @@ It holds two kinds of entry: a **lesson** (a mistake, and the check that avoids 
   finds the similar lesson and asks for a `confirm`. A fact is shown only in the repositories named
   when it was learned (`--also-repo` adds one).
 - **It forgets.** `feedback` says which entries helped. After 10 "irrelevant" verdicts in a row, or 2
-  "wrong" ones, an entry is archived. `confirm` brings it back.
+  "wrong" ones, an entry is archived. `confirm` brings it back. Only "wrong" can replace an earlier
+  verdict.
 - **It notices change.** When a file that an entry depends on has changed, `recall` lists it under
   `recheck`.
 - **It refuses private text**: tokens, passwords, keys, email addresses, social security and card
@@ -1294,9 +1218,14 @@ it up with `agentbrain export --out FILE`, which is safe to sync, and load that 
 database with `agentbrain restore FILE`. `agentbrain stats` shows whether the entries help.
 Restore rolls back all rows if a backup is incomplete.
 
-`agentbrain import-lessons --dir DIR` copies the active lessons of an
-[`agentflow lessons`](#agentflow-lessons-feed-past-review-findings-back-into-the-next-review) folder once, with their counts. It does not
-change the folder, and `agentflow` does not read agentbrain yet.
+`agentflow codex` and `agentflow claude` with [`--protocol`](#--protocol-fixreview-the-review-rules-and-output-format-built-in)
+recall entries and report the verdicts by themselves. For other work, run `recall` before you plan
+a change and `feedback` after it. When a reviewer's finding turns out to be wrong, save it with a
+title that starts with `False alarm:`, so the next reviewer does not repeat it.
+
+`agentbrain import-lessons --dir DIR` copies a folder of Markdown lessons once, with their counts,
+and does not change it. It is for folders that the former `agentflow lessons` command kept: the
+package doc in `internal/brain/lessons` has the format. A second run adds only what is new.
 
 In a sandbox that cannot write the database, `recall` still answers but records nothing.
 

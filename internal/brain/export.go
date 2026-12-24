@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/TysonLabs/agentctl/internal/flow/lessons"
+	"github.com/TysonLabs/agentctl/internal/brain/lessons"
 )
 
 type exportLine struct {
@@ -193,18 +193,27 @@ type ImportResult struct {
 	Skipped    map[string]string `json:"skipped"`
 }
 
-// ImportLessons copies the active lessons of an `agentflow lessons` folder,
-// with their counts. It reads the folder and never changes it. A second run
-// adds only lessons that are new. A lesson that already helped twice, or was
-// seen in a second repository, is shown everywhere.
+// falseAlarm starts the title of a lesson about a report that was wrong.
+const falseAlarm = "False alarm: "
+
+// ImportLessons copies the active lessons and the reviewer false positives of a
+// Markdown folder (package lessons has the format), with their counts. It reads
+// the folder and never changes it. A second run adds only what is new. A lesson
+// that already helped twice, or was seen in a second repository, is shown
+// everywhere.
 func (s *Store) ImportLessons(ctx context.Context, dir string) (ImportResult, error) {
 	res := ImportResult{Skipped: map[string]string{}}
 	v, err := lessons.Load(dir)
 	if err != nil {
 		return res, err
 	}
+	for _, f := range v.FalsePositives {
+		v.Lessons = append(v.Lessons, lessons.Lesson{ID: f.ID, Title: falseAlarm + f.Title, Topics: f.Topics, Repo: f.Repo,
+			Date: f.Date, Last: f.Date, Used: f.Seen - 1, What: f.Why, Avoid: f.Tell}) // Seen counts the first time too
+	}
 	err = s.tx(ctx, func(tx *sql.Tx) error {
 		for _, l := range v.Lessons {
+			l.Used = max(l.Used, 0)
 			if l.File == lessons.ArchiveFile {
 				continue
 			}

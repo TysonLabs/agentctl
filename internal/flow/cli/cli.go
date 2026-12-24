@@ -2,8 +2,8 @@
 // assigned in this package and nowhere else, one table per command
 // (exitCodes for codex, coderabbitExitCodes for coderabbit, shipExitCodes
 // for ship verify, prExitCodes for pr wait, replyExitCodes for pr reply,
-// prMergeExitCodes for pr merge, prOpenExitCodes for pr open, lessonsExitCodes
-// for lessons, branchExitCodes for branch sync, redcheckExitCodes for redcheck,
+// prMergeExitCodes for pr merge, prOpenExitCodes for pr open,
+// branchExitCodes for branch sync, redcheckExitCodes for redcheck,
 // lockExitCodes for lock, gateExitCodes for gate). 0 is success, 1 a usage or
 // precondition error, 124 a timeout and 130 an interruption for every command,
 // except that lock run passes its command's exit code through and reports a
@@ -64,9 +64,6 @@ Usage:
                                                services.toml; receipts per tree
   agentflow gate --check [--rev REV]           exit 0 only if that tree passed every step
                                                (see: agentflow gate --help)
-  agentflow lessons <subcommand>               code-review lessons: brief, bump, add, seen,
-                                               search, triage, retire, stats
-                                               (see: agentflow lessons --help)
   agentflow redcheck --test CMD --commit SHA|--base REF|--uncommitted
                                                prove a fix's new test fails without the fix
                                                (see: agentflow redcheck --help)
@@ -99,12 +96,6 @@ codex and claude flags:
                           and result.json (default: a new temp dir)
   --max-prompt-bytes N    refuse prompts over N bytes (default 80000)
   --max-budget-usd N      claude only: stop the run at this spend
-  --lessons TOPICS        append the learned-checks section for these lesson
-                          topics (comma-separated) to the prompt; needs a prompt
-                          for codex (claude's default brief counts)
-  --lessons-repo NAME     rank that repo's lessons first (default: the name of
-                          --dir's origin remote)
-  --lessons-dir DIR       the lessons folder (default: $AGENTFLOW_LESSONS_DIR)
   --format json|text      result on stdout as JSON (default) or a text summary
   --protocol fix|review   wrap the brief in the built-in review protocol: rules
                           before it, the fixed output format after it. fix needs
@@ -112,6 +103,10 @@ codex and claude flags:
                           optional with a scope. The JSON adds "findings",
                           parsed from final.md (null plus a warning if it does
                           not follow the format; the exit code is unchanged)
+                          If agentbrain has notes that fit the brief and the
+                          changed files, the reviewer checks them last, and its
+                          verdicts are recorded ("notes" in the JSON)
+  --no-recall             a protocol review without those notes
   --test-cmd CMD          fix protocol: a targeted test command the reviewer
                           runs after its fixes (repeatable)
 
@@ -180,7 +175,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		defer stop()
 		return runGate(ctx, args[1:], stdout, stderr)
 	case "lessons":
-		return runLessons(args[1:], stdout, stderr)
+		fmt.Fprintln(stderr, "agentflow lessons: "+lessonsGone)
+		return 1
 	case "branch":
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
@@ -225,9 +221,7 @@ func runAgent(ctx context.Context, name string, b agent.Backend, args []string, 
 		promptFile string
 		maxBytes   int
 		paths      pathList
-		lessonTops string
-		lessonRepo string
-		lessonDir  string
+		noRecall   bool
 		protoFlag  string
 		testCmds   pathList
 	)
@@ -244,9 +238,10 @@ func runAgent(ctx context.Context, name string, b agent.Backend, args []string, 
 	fs.DurationVar(&o.Stall, "stall", 10*time.Minute, "")
 	fs.StringVar(&o.OutDir, "out", "", "")
 	fs.IntVar(&maxBytes, "max-prompt-bytes", 80000, "")
-	fs.StringVar(&lessonTops, "lessons", "", "")
-	fs.StringVar(&lessonRepo, "lessons-repo", "", "")
-	fs.StringVar(&lessonDir, "lessons-dir", "", "")
+	fs.BoolVar(&noRecall, "no-recall", false, "")
+	for _, old := range []string{"lessons", "lessons-repo", "lessons-dir"} {
+		fs.Func(old, "", func(string) error { return errors.New(lessonsGone) })
+	}
 	format := formatFlag(fs)
 	fs.StringVar(&protoFlag, "protocol", "", "")
 	fs.Var(&testCmds, "test-cmd", "")
@@ -299,10 +294,14 @@ func runAgent(ctx context.Context, name string, b agent.Backend, args []string, 
 	if err != nil {
 		return fail("%v", err)
 	}
+	if noRecall && proto == agent.ProtocolNone {
+		return fail("--no-recall needs --protocol: only a protocol review recalls notes")
+	}
+	brief := prompt
 	if proto != agent.ProtocolNone {
-		// Protocol first, then the brief and the output format; the
-		// learned-checks section and the diff follow below.
-		prompt = agent.WrapBrief(agent.ProtocolPrompt{Mode: proto, TestCmds: testCmds, Lessons: lessonTops != ""}, prompt)
+		// Protocol first, then the brief and the output format; the earlier
+		// notes and the diff follow below.
+		prompt = agent.WrapBrief(agent.ProtocolPrompt{Mode: proto, TestCmds: testCmds}, prompt)
 	}
 	if prompt == "" && b == agent.Claude {
 		prompt = defaultReviewBrief
@@ -337,19 +336,13 @@ func runAgent(ctx context.Context, name string, b agent.Backend, args []string, 
 	}
 	o.Bin = os.Getenv("AGENTFLOW_" + strings.ToUpper(name))
 
-	if lessonTops == "" && (lessonRepo != "" || lessonDir != "") {
-		return fail("--lessons-repo and --lessons-dir need --lessons")
-	}
-	if lessonTops != "" {
-		if prompt == "" {
-			return fail("--lessons needs --prompt, --prompt-file or --protocol (codex's built-in reviewer takes no extra instructions)")
-		}
-		section, err := lessonsSection(o.Dir, lessonDir, lessonTops, lessonRepo)
-		if err != nil {
-			return fail("--lessons: %v", err)
-		}
+	var notes recalled
+	if proto != agent.ProtocolNone && !noRecall {
+		notes = recallNotes(ctx, o.Dir, brief, o.Scope)
 		// Before BuildPrompt, so the diff stays last and the size cap counts the section.
-		prompt = strings.TrimRight(prompt, "\n") + "\n\n" + section
+		if section := agent.NotesSection(notes.list); section != "" {
+			prompt = strings.TrimRight(prompt, "\n") + "\n\n" + section
+		}
 	}
 
 	if prompt != "" {
@@ -379,6 +372,7 @@ func runAgent(ctx context.Context, name string, b agent.Backend, args []string, 
 		return fail("%v", err)
 	}
 	res.SetFindings(proto)
+	notes.report(&res)
 	out, _ := json.MarshalIndent(res, "", "  ")
 	out = append(out, '\n')
 	_ = os.WriteFile(filepath.Join(o.OutDir, "result.json"), out, 0o644)
@@ -395,6 +389,8 @@ func runAgent(ctx context.Context, name string, b agent.Backend, args []string, 
 	}
 	return code
 }
+
+const lessonsGone = "removed: a review with --protocol recalls earlier notes from agentbrain by itself, so drop the --lessons flags; to look up or save a lesson, see `agentbrain --help`"
 
 // protocolFlags checks --protocol and --test-cmd against --write. The mode is
 // explicit, not implied by --write, so a dropped --write is refused instead of

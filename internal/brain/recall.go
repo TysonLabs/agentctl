@@ -24,8 +24,9 @@ const fadeAfter = 10
 // wrongLimit is how many "wrong" verdicts archive an entry.
 const wrongLimit = 2
 
-// maxTerms bounds the search: more words add noise, not precision.
-const maxTerms = 40
+// maxTerms bounds the work of one search. It holds a whole review brief: on 48
+// past reviews, all its words found lessons that its first 40 did not.
+const maxTerms = 500
 
 // camel matches a name such as parseRetryAfter.
 var camel = regexp.MustCompile(`\b[A-Za-z]+[a-z0-9][A-Z][A-Za-z0-9]*\b`)
@@ -202,8 +203,15 @@ func (s *Store) Feedback(ctx context.Context, recallID string, verdicts map[int6
 			if old == v {
 				continue // a retry
 			}
-			if old != "" {
+			// The author may find that a note which convinced the reviewer was
+			// wrong. No other verdict changes.
+			if old != "" && v != Wrong {
 				return refuse("entry %d already has the verdict %q in this recall", id, old)
+			}
+			if old == Used {
+				if _, err := tx.ExecContext(ctx, "UPDATE entries SET used = used - 1 WHERE id = ?", id); err != nil {
+					return err
+				}
 			}
 			if _, err := tx.ExecContext(ctx, "UPDATE shown SET verdict = ? WHERE recall_id = ? AND entry_id = ?", v, recallID, id); err != nil {
 				return err

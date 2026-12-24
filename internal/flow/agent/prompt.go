@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -64,6 +65,21 @@ func ValidateScope(dir string, s Scope) error {
 		return ErrEmptyDiff
 	}
 	return nil
+}
+
+var changedPathRe = regexp.MustCompile(`(?m)^(?:--- a|\+\+\+ b)/(\S.*)$`)
+
+// ChangedPaths lists the files that a scope's diff changes, by their path in
+// the repository.
+func ChangedPaths(dir string, s Scope) ([]string, error) {
+	diff, _, err := scopedDiff(dir, s)
+	var out []string
+	for _, m := range changedPathRe.FindAllStringSubmatch(diff, -1) {
+		if !slices.Contains(out, m[1]) {
+			out = append(out, m[1])
+		}
+	}
+	return out, err
 }
 
 // scopedDiff renders the diff for a scope, with renames detected (-M) so a

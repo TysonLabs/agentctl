@@ -127,6 +127,7 @@ type Result struct {
 	// warning then says why). Without one, both are omitted.
 	Protocol string     `json:"protocol,omitempty"`
 	Findings *[]Finding `json:"findings,omitempty"`
+	Notes    *Notes     `json:"notes,omitempty"` // the earlier notes in the prompt, if any
 	Warnings []string   `json:"warnings,omitempty"`
 }
 

@@ -32,7 +32,6 @@ func ParseProtocol(s string) (Protocol, error) {
 type ProtocolPrompt struct {
 	Mode     Protocol
 	TestCmds []string // fix mode: the targeted tests to run
-	Lessons  bool     // a learned-checks section follows: explain the [learned lNNN] tag
 }
 
 // reachableRule is the bar for a finding, shared by both modes. A reviewer
@@ -69,8 +68,6 @@ Rules:
 - If you see a problem that you judge is not worth fixing, list it under "Not fixed" with the reason.
 `
 
-const lessonsRule = "- For a finding from the learned-checks section, put its tag at the end of the heading line, for example `### F2 [Minor] a/b.go:7 [learned l12]`.\n"
-
 // The example uses placeholders that do not parse, so an answer that copies
 // it unchanged is reported as malformed rather than as a finding.
 const outputFormat = `## Output format
@@ -100,7 +97,7 @@ TEST: <TESTTEXT>
 `
 
 // WrapBrief returns the protocol header, the caller's brief and the output
-// format, in that order. The caller appends the learned-checks section and
+// format, in that order. The caller appends the earlier notes (Notes.Section) and
 // then the diff (BuildPrompt), so the size cap counts all of it.
 func WrapBrief(p ProtocolPrompt, brief string) string {
 	var b strings.Builder
@@ -116,9 +113,6 @@ func WrapBrief(p ProtocolPrompt, brief string) string {
 		fix, test = "<what you changed>", "<the test you added; it fails without the fix>"
 	} else {
 		b.WriteString(reviewHeader)
-	}
-	if p.Lessons {
-		b.WriteString(lessonsRule)
 	}
 	b.WriteString("\n## Brief\n\n")
 	if brief = strings.TrimSpace(brief); brief != "" {
@@ -137,7 +131,7 @@ type Finding struct {
 	Severity string `json:"severity"` // Blocker, Major or Minor
 	File     string `json:"file"`
 	Line     int    `json:"line"`
-	Learned  string `json:"learned,omitempty"` // "l12" when tagged [learned l12]
+	Learned  string `json:"learned,omitempty"` // "12" when tagged [learned 12]: the id of an earlier note
 	Why      string `json:"why"`
 	Fix      string `json:"fix"`
 	Test     string `json:"test"`
@@ -148,8 +142,8 @@ var (
 	notFixedHeadRe = regexp.MustCompile(`^##\s+Not fixed\s*$`)
 	sectionRe      = regexp.MustCompile(`^##\s`)
 	blockStartRe   = regexp.MustCompile(`^###\s+F\d`)
-	// ### F1 [Major] path/to/file.go:42 [learned l12]   (a line range 42-48 keeps 42)
-	blockHeadRe = regexp.MustCompile(`^###\s+(F\d+)\s+\[([A-Za-z]+)\]\s+(\S(?:.*\S)?):(\d+)(?:-\d+)?(?:\s+\[learned\s+(l\d+)\])?\s*$`)
+	// ### F1 [Major] path/to/file.go:42 [learned 12]   (a line range 42-48 keeps 42)
+	blockHeadRe = regexp.MustCompile(`^###\s+(F\d+)\s+\[([A-Za-z]+)\]\s+(\S(?:.*\S)?):(\d+)(?:-\d+)?(?:\s+\[learned\s+(\d+)\])?\s*$`)
 	fieldRe     = regexp.MustCompile(`^(WHY|FIX|TEST):\s?(.*)$`)
 	noneRe      = regexp.MustCompile(`(?i)^\s*none\.?\s*$`)
 )
