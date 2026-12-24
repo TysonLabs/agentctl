@@ -188,9 +188,6 @@ func Run(args []string, stdout, stderr io.Writer) int {
 			if pack != nil {
 				st.Pack, st.PackDir = pack.Name, pack.Dir
 			}
-			if pack == nil && setup.Count(changes, setup.OpDelete, setup.OpForget) == len(st.Files) {
-				st.Pack, st.PackDir = "", ""
-			}
 			res.Status = "applied"
 			if cmd == "remove" {
 				res.Status = "removed"

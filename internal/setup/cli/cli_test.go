@@ -209,6 +209,30 @@ func TestRemoveDeletesOnlyItsOwnFiles(t *testing.T) {
 	}
 }
 
+func TestFailedRemoveKeepsThePackRecorded(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root ignores folder permissions")
+	}
+	e := newEnv(t)
+	e.run(0, "apply", "--pack", e.pack)
+	locked := filepath.Join(e.home, ".claude", "skills", "solo")
+	if err := os.Chmod(locked, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+	e.run(1, "remove")
+	if r := e.run(0, "status"); r.Pack != "demo" || r.Status != "in_sync" {
+		t.Errorf("status after a failed remove = %+v", r)
+	}
+	if err := os.Chmod(locked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.run(0, "remove")
+	if r := e.run(0, "status"); r.Status != "nothing_installed" {
+		t.Errorf("status = %+v", r)
+	}
+}
+
 func TestSymlinksAreNeverFollowed(t *testing.T) {
 	e := newEnv(t)
 	outside := t.TempDir()

@@ -75,6 +75,11 @@ func LoadState(path string) (*State, error) {
 }
 
 func (s *State) save(path string) error {
+	if len(s.Files) == 0 {
+		// Forget the pack only once its last file is gone: a removal that
+		// failed halfway must still name it.
+		s.Pack, s.PackDir = "", ""
+	}
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
