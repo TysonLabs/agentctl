@@ -32,7 +32,10 @@ background; it exits when there is something to do.
                      from gh; never guessed)
   --timeout DUR      give up after DUR (default 45m)
   --interval DUR     delay between checks (default 30s)
-  --once             check once and exit (2 = not reviewed yet)
+  --settle DUR       trust the result only after CodeRabbit's summary comment
+                     has been unchanged for DUR (default 60s; 0 = at once):
+                     inline threads can arrive after the summary
+  --once             check once and exit (2 = not reviewed or not settled yet)
   --bodies           add each open thread's full first comment ("body") and
                      its reply count ("replies"); text mode prints the bodies
                      indented under each thread
@@ -51,7 +54,7 @@ resolveReviewThread), path, line, url and the first line of its comment;
 "next" says what to do.
 
 Exit codes: 0 reviewed, no open threads · 1 usage or gh error · 2 not
-reviewed yet (--once) · 3 review skipped (draft, base, paused) · 4 rate-limited
+reviewed or not settled yet (--once) · 3 review skipped (draft, base, paused) · 4 rate-limited
 · 5 PR closed before its head was reviewed · 10 reviewed, open threads
 · 124 timeout · 130 interrupted.
 
@@ -193,6 +196,7 @@ func runPR(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&o.Repo, "repo", "", "")
 	fs.DurationVar(&o.Timeout, "timeout", 45*time.Minute, "")
 	fs.DurationVar(&o.Interval, "interval", 30*time.Second, "")
+	fs.DurationVar(&o.Settle, "settle", time.Minute, "")
 	fs.BoolVar(&o.Once, "once", false, "")
 	fs.BoolVar(&o.Bodies, "bodies", false, "")
 	format := formatFlag(fs)
@@ -214,6 +218,9 @@ func runPR(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	o.PR = n
 	if o.Timeout <= 0 || o.Interval <= 0 {
 		return fail("--timeout and --interval must be positive")
+	}
+	if o.Settle < 0 {
+		return fail("--settle must not be negative")
 	}
 	bin := os.Getenv("AGENTFLOW_GH")
 	if bin == "" {
