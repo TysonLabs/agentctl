@@ -50,6 +50,15 @@ func (t Target) Installed() bool {
 	return err == nil && info.IsDir()
 }
 
+// safetyRoot is the harness-owned folder below which no symlink may be
+// traversed. Codex keeps shared skills beside its own home, under ~/.agents.
+func (t Target) safetyRoot(path string) string {
+	if path == t.Instructions {
+		return t.Home
+	}
+	return filepath.Dir(t.Skills)
+}
+
 // display shortens a path under the user's home to ~/….
 func (t Target) display(path string) string {
 	if rel, err := filepath.Rel(t.userHome, path); err == nil && filepath.IsLocal(rel) {

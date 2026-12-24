@@ -152,14 +152,19 @@ func Run(args []string, stdout, stderr io.Writer) int {
 			res.Pack = pack.Name
 			var present []setup.Target
 			for _, t := range targets {
-				if t.Installed() {
+				switch {
+				case pack.HasTarget(t.Name) && t.Installed():
 					present = append(present, t)
-				} else {
+				case pack.HasTarget(t.Name):
 					res.Skipped = append(res.Skipped, t.Name)
+				case st.HasTarget(t.Name):
+					// A target removed from the manifest still needs its old files
+					// cleaned up, even if its harness folder has since disappeared.
+					present = append(present, t)
 				}
 			}
 			if targets = present; len(targets) == 0 {
-				return fail(errors.New("no selected harness is installed here"))
+				return fail(errors.New("no selected pack target is installed here"))
 			}
 		}
 		changes := setup.Plan(pack, st, targets)

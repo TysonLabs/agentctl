@@ -75,8 +75,12 @@ func LoadPack(dir string) (*Pack, error) {
 	if err != nil {
 		return nil, err
 	}
+	manifestData, err := readPackRegular(dir, packFile)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", packFile, err)
+	}
 	var m manifest
-	md, err := toml.DecodeFile(filepath.Join(dir, packFile), &m)
+	md, err := toml.Decode(string(manifestData), &m)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", packFile, err)
 	}
@@ -99,12 +103,12 @@ func LoadPack(dir string) (*Pack, error) {
 			if !filepath.IsLocal(t.Prepend) {
 				return nil, fmt.Errorf("%s: targets.%s.prepend must be a path inside the pack", packFile, name)
 			}
-			if p.prepend[name], err = readRegular(filepath.Join(dir, t.Prepend)); err != nil {
+			if p.prepend[name], err = readPackRegular(dir, t.Prepend); err != nil {
 				return nil, fmt.Errorf("targets.%s.prepend: %w", name, err)
 			}
 		}
 	}
-	p.instructions, err = readRegular(filepath.Join(dir, instructionsFile))
+	p.instructions, err = readPackRegular(dir, instructionsFile)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
@@ -122,9 +126,19 @@ func LoadPack(dir string) (*Pack, error) {
 
 func (p *Pack) loadSkills(m manifest) error {
 	root := filepath.Join(p.Dir, "skills")
-	entries, err := os.ReadDir(root)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	var entries []os.DirEntry
+	info, err := os.Lstat(root)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+	case err != nil:
 		return err
+	case !info.IsDir():
+		return fmt.Errorf("%s is not a folder", root)
+	default:
+		entries, err = os.ReadDir(root)
+		if err != nil {
+			return err
+		}
 	}
 	found := map[string]bool{}
 	for _, e := range entries {
@@ -244,6 +258,26 @@ func readRegular(path string) ([]byte, error) {
 	return os.ReadFile(path)
 }
 
+// readPackRegular reads a path inside root without traversing a symlink in
+// any of its parent folders. The pack root itself is the folder the caller
+// selected, but every component below it belongs to the pack and must be real.
+func readPackRegular(root, rel string) ([]byte, error) {
+	if !filepath.IsLocal(rel) {
+		return nil, fmt.Errorf("%s is not a path inside the pack", rel)
+	}
+	path := filepath.Join(root, rel)
+	for dir := filepath.Dir(path); dir != root && len(dir) > len(root); dir = filepath.Dir(dir) {
+		info, err := os.Lstat(dir)
+		if err != nil {
+			return nil, err
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("%s is a symlink or a file, not a folder", dir)
+		}
+	}
+	return readRegular(path)
+}
+
 // want is one file the pack puts on this machine.
 type want struct {
 	target string
@@ -252,6 +286,9 @@ type want struct {
 	data   []byte
 	exec   bool
 }
+
+// HasTarget reports whether the manifest enables name.
+func (p *Pack) HasTarget(name string) bool { return p.targets[name] }
 
 // wants lists the files the pack installs for t, sorted by path.
 func (p *Pack) wants(t Target) []want {
@@ -274,7 +311,8 @@ func (p *Pack) wants(t Target) []want {
 			continue
 		}
 		for _, f := range s.files {
-			out = append(out, want{target: t.Name, path: filepath.Join(t.Skills, s.name, filepath.FromSlash(f.rel)), root: t.Skills, data: expand(f.rel, f.data), exec: f.exec})
+			path := filepath.Join(t.Skills, s.name, filepath.FromSlash(f.rel))
+			out = append(out, want{target: t.Name, path: path, root: t.safetyRoot(path), data: expand(f.rel, f.data), exec: f.exec})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].path < out[j].path })

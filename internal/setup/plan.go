@@ -82,22 +82,30 @@ func (s *State) save(path string) error {
 	return writeFile(path, append(data, '\n'), 0o600)
 }
 
+// HasTarget reports whether state still owns any file for name.
+func (s *State) HasTarget(name string) bool {
+	for _, rec := range s.Files {
+		if rec.Target == name {
+			return true
+		}
+	}
+	return false
+}
+
 // look returns the digest of the file at path ("" if there is none) and an
 // error for anything that is not a plain file reached without symlinks below root.
+// root itself may be a symlink: dotfile managers often link ~/.claude.
 func look(root, path string) (string, error) {
 	rel, err := filepath.Rel(root, path)
-	if err != nil || !filepath.IsLocal(rel) {
+	if err != nil || rel == "." || !filepath.IsLocal(rel) {
 		return "", fmt.Errorf("outside %s", root)
 	}
-	for dir := filepath.Dir(path); dir != root && len(dir) > len(root); dir = filepath.Dir(dir) {
+	for dir := filepath.Dir(path); dir != root; dir = filepath.Dir(dir) {
 		info, err := os.Lstat(dir)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return "", err
 		}
-		if !info.IsDir() {
+		if err == nil && !info.IsDir() {
 			return "", fmt.Errorf("%s is a symlink or a file, not a folder", dir)
 		}
 	}
@@ -140,10 +148,7 @@ func Plan(p *Pack, st *State, targets []Target) []Change {
 			continue
 		}
 		c := Change{Op: OpDelete, Target: rec.Target, Path: path}
-		root := t.Skills
-		if path == t.Instructions {
-			root = t.Home
-		}
+		root := t.safetyRoot(path)
 		cur, err := look(root, path)
 		c.was = cur
 		switch {
@@ -237,10 +242,7 @@ func Apply(changes []Change, st *State, statePath, backupRoot string, targets []
 	backup := ""
 	for i, c := range changes {
 		t := roots[c.Target]
-		root := t.Skills
-		if c.Path == t.Instructions {
-			root = t.Home
-		}
+		root := t.safetyRoot(c.Path)
 		if c.Op == OpCreate || c.Op == OpUpdate || c.Op == OpDelete {
 			// Another session may have edited the file since the plan was made.
 			if cur, err := look(root, c.Path); err != nil || cur != c.was {
@@ -270,7 +272,11 @@ func Apply(changes []Change, st *State, statePath, backupRoot string, targets []
 		case OpDelete:
 			if err = os.Remove(c.Path); err == nil {
 				// Drop folders this emptied; Remove refuses one that still holds files.
-				for dir := filepath.Dir(c.Path); len(dir) > len(root) && os.Remove(dir) == nil; dir = filepath.Dir(dir) {
+				cleanupRoot := t.Skills
+				if c.Path == t.Instructions {
+					cleanupRoot = t.Home
+				}
+				for dir := filepath.Dir(c.Path); len(dir) > len(cleanupRoot) && os.Remove(dir) == nil; dir = filepath.Dir(dir) {
 				}
 			}
 		}

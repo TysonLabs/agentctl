@@ -175,6 +175,23 @@ func TestAdoptsIdenticalAndEmptyFiles(t *testing.T) {
 	}
 }
 
+func TestHarnessFolderMayBeASymlink(t *testing.T) {
+	e := newEnv(t)
+	dotfiles, link := t.TempDir(), filepath.Join(e.home, ".claude")
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(dotfiles, link); err != nil {
+		t.Skip(err)
+	}
+	e.run(0, "apply", "--pack", e.pack)
+	e.run(0, "status")
+	e.run(0, "remove")
+	if e.exists(".claude/CLAUDE.md") || e.exists(".claude/skills/ship") {
+		t.Error("remove left files behind")
+	}
+}
+
 func TestRemoveDeletesOnlyItsOwnFiles(t *testing.T) {
 	e := newEnv(t)
 	e.write(e.home, ".agents/skills/other/SKILL.md", "not ours")
@@ -214,6 +231,32 @@ func TestSymlinksAreNeverFollowed(t *testing.T) {
 	e.run(1, "plan", "--pack", e.pack)
 }
 
+func TestHarnessSkillsFolderSymlinkIsNeverFollowed(t *testing.T) {
+	e := newEnv(t)
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(e.home, ".claude", "skills")); err != nil {
+		t.Skip(err)
+	}
+	e.run(2, "apply", "--pack", e.pack, "--target", "claude")
+	if left, _ := os.ReadDir(outside); len(left) != 0 {
+		t.Errorf("wrote through the harness skills symlink: %v", left)
+	}
+	if e.exists(".claude/CLAUDE.md") || e.exists(".local") {
+		t.Error("a conflicting apply wrote files or state")
+	}
+}
+
+func TestPackDoesNotFollowDirectorySymlinks(t *testing.T) {
+	e := newEnv(t)
+	outside := t.TempDir()
+	e.write(outside, "private.md", "private material\n")
+	if err := os.Symlink(outside, filepath.Join(e.pack, "linked")); err != nil {
+		t.Skip(err)
+	}
+	e.write(e.pack, "pack.toml", "name = \"demo\"\n[targets.claude]\nprepend = \"linked/private.md\"\n")
+	e.run(1, "plan", "--pack", e.pack)
+}
+
 func TestTargetSelection(t *testing.T) {
 	e := newEnv(t)
 	if err := os.Remove(filepath.Join(e.home, ".codex")); err != nil {
@@ -224,6 +267,34 @@ func TestTargetSelection(t *testing.T) {
 	}
 	e.run(1, "plan", "--target", "codex")
 	e.run(1, "plan", "--target", "emacs")
+}
+
+func TestDroppedMissingTargetRemovesItsRecordedFiles(t *testing.T) {
+	e := newEnv(t)
+	e.run(0, "apply", "--pack", e.pack)
+	if err := os.RemoveAll(filepath.Join(e.home, ".codex")); err != nil {
+		t.Fatal(err)
+	}
+	e.write(e.pack, "pack.toml", "name = \"demo\"\n[targets.claude]\n[skills.solo]\ntargets = [\"claude\"]\n")
+	e.run(0, "apply")
+	if e.exists(".agents/skills/ship/SKILL.md") || e.exists(".agents/skills/solo/SKILL.md") {
+		t.Error("files for the dropped target were left installed")
+	}
+	if r := e.run(0, "remove", "--target", "codex"); len(r.Changes) != 0 {
+		t.Errorf("dropped target remains in state: %+v", r.Changes)
+	}
+}
+
+func TestAllSkippedPackIsNotRecordedAsInstalled(t *testing.T) {
+	e := newEnv(t)
+	if err := os.Remove(filepath.Join(e.home, ".codex")); err != nil {
+		t.Fatal(err)
+	}
+	e.write(e.pack, "pack.toml", "name = \"demo\"\n[targets.codex]\nprepend = \"codex.md\"\n")
+	e.run(1, "apply", "--pack", e.pack)
+	if e.exists(".local") || e.exists(".agents") || e.exists(".claude/CLAUDE.md") {
+		t.Error("an entirely skipped pack was recorded or installed")
+	}
 }
 
 func TestBadPacks(t *testing.T) {
