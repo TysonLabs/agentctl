@@ -30,8 +30,8 @@ background and keep working; your harness tells you when it exits. Never wait in
    Then audit every fix it made: accept it, revert it, or amend it, each one for a
    stated reason. Prove a fix's new test fails without it: `agentflow redcheck --test
    '<cmd>' --uncommitted` (or `--commit <sha>`). For a read-only review, drop `--write` and use `--protocol review`. For a big diff, run one pass per area with
-   `--path`. If you keep a lessons folder (`AGENTFLOW_LESSONS_DIR`), add
-   `--lessons <the diff's topics>` so the reviewer also checks past defects. Exit 0 means `final.md` holds a real answer; anything else means there was
+   `--path`. The reviewer also checks notes that agentbrain recalls. If you find that one
+   misled it, run `agentbrain feedback <recall_id> --wrong <id>`. Exit 0 means `final.md` holds a real answer; anything else means there was
    no review (see the exit table in the README). **If you are the reviewer,** this step
    is done by you: review, fix what the brief asks, report, and stop. Don't start
    another review or follow the rest of this list.

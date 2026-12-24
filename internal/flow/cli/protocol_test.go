@@ -63,10 +63,10 @@ func TestProtocolPromptOrderAndFindings(t *testing.T) {
 		for _, mode := range []string{"fix", "review"} {
 			t.Run(backend+"/"+mode, func(t *testing.T) {
 				repo := protocolRepo(t)
+				learnNote(t, repo, "Fresh packages need a marker comment")
 				stdinCopy := fakeAgent(t, backend, protocolFinal)
 				args := []string{backend, "--dir", repo, "--uncommitted", "--out", t.TempDir(),
-					"--prompt", "BRIEF-MARKER: the change", "--protocol", mode,
-					"--lessons", "concurrency", "--lessons-dir", lessonsFixture(t)}
+					"--prompt", "BRIEF-MARKER: a marker in the fresh package", "--protocol", mode}
 				if mode == "fix" {
 					args = append(args, "--write", "--test-cmd", "go test ./x", "--test-cmd", "make check")
 				}
@@ -76,7 +76,7 @@ func TestProtocolPromptOrderAndFindings(t *testing.T) {
 				}
 				sent, _ := os.ReadFile(stdinCopy)
 				s := string(sent)
-				order := []string{"## Review protocol: " + mode + " mode", "BRIEF-MARKER", "## Output format", "- **l1**", "```diff", "// FRESH"}
+				order := []string{"## Review protocol: " + mode + " mode", "BRIEF-MARKER", "## Output format", "## Earlier notes (second pass)", "- **1**: Fresh packages", "- <id>: <verdict>", "```diff", "// FRESH"}
 				last := -1
 				for _, marker := range order {
 					i := strings.Index(s, marker)
@@ -84,9 +84,6 @@ func TestProtocolPromptOrderAndFindings(t *testing.T) {
 						t.Fatalf("%q at %d, want after %d:\n%s", marker, i, last, s)
 					}
 					last = i
-				}
-				if !strings.Contains(s, "[learned l12]") {
-					t.Error("the learned tag is not explained with --lessons")
 				}
 				if mode == "fix" {
 					for _, want := range []string{"Do not commit", "- `go test ./x`", "- `make check`"} {
@@ -105,7 +102,7 @@ func TestProtocolPromptOrderAndFindings(t *testing.T) {
 				if err := json.Unmarshal([]byte(out), &res); err != nil {
 					t.Fatal(err)
 				}
-				if res.Protocol != mode || len(res.Findings) != 1 || res.Findings[0]["file"] != "new.go" || res.Warnings != nil {
+				if res.Protocol != mode || len(res.Findings) != 1 || res.Findings[0]["file"] != "new.go" || len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "no verdict") {
 					t.Errorf("result: %s", out)
 				}
 			})
@@ -113,7 +110,7 @@ func TestProtocolPromptOrderAndFindings(t *testing.T) {
 	}
 }
 
-func TestProtocolWithoutLessonsOrBrief(t *testing.T) {
+func TestProtocolWithoutNotesOrBrief(t *testing.T) {
 	for _, backend := range []string{"codex", "claude"} {
 		t.Run(backend, func(t *testing.T) {
 			repo := protocolRepo(t)

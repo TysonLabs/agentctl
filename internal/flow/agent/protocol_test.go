@@ -19,7 +19,7 @@ WHY: a nil map write panics when the cache is cold.
 FIX: initialise the map in New.
 TEST: TestColdCache in a_test.go; it panics without the fix.
 
-### F2 [Minor] cmd/b c.go:7 [learned l12]
+### F2 [Minor] cmd/b c.go:7 [learned 12]
 WHY: the error is dropped.
 FIX: return it.
 TEST: TestErrReturned.
@@ -39,7 +39,7 @@ func TestParseFindingsGood(t *testing.T) {
 			Why:  "a nil map write panics when the cache is cold.\n  It happens on the first request.",
 			Fix:  "initialise the map in New.",
 			Test: "TestColdCache in a_test.go; it panics without the fix."},
-		{ID: "F2", Severity: "Minor", File: "cmd/b c.go", Line: 7, Learned: "l12",
+		{ID: "F2", Severity: "Minor", File: "cmd/b c.go", Line: 7, Learned: "12",
 			Why: "the error is dropped.", Fix: "return it.", Test: "TestErrReturned."},
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -145,11 +145,8 @@ func TestWrapBrief(t *testing.T) {
 			}
 		}
 		if strings.Contains(s, "[learned") {
-			t.Error("learned tag explained without --lessons")
+			t.Error("learned tag explained without notes")
 		}
-	}
-	if !strings.Contains(WrapBrief(ProtocolPrompt{Mode: ProtocolReview, Lessons: true}, "b"), "[learned l12]") {
-		t.Error("learned tag not explained with --lessons")
 	}
 	if _, err := ParseProtocol("fixes"); err == nil {
 		t.Error("ParseProtocol accepted an unknown mode")

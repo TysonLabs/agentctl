@@ -24,20 +24,22 @@ const fadeAfter = 10
 // wrongLimit is how many "wrong" verdicts archive an entry.
 const wrongLimit = 2
 
-// maxTerms bounds the search: more words add noise, not precision.
-const maxTerms = 40
+// maxTerms bounds the work of one search. It holds a whole review brief: on 48
+// past reviews, all its words found lessons that its first 40 did not.
+const maxTerms = 500
 
 // camel matches a name such as parseRetryAfter.
 var camel = regexp.MustCompile(`\b[A-Za-z]+[a-z0-9][A-Z][A-Za-z0-9]*\b`)
 
 // RecallRequest describes the work at hand.
 type RecallRequest struct {
-	Repo  string
-	Dir   string   // the checkout, to see which files have changed
-	Paths []string // files in hand, relative to Dir
-	Task  string
-	Limit int
-	Peek  bool // do not record that the entries were shown
+	Repo   string
+	Dir    string   // the checkout, to see which files have changed
+	Paths  []string // files in hand, relative to Dir
+	Task   string
+	Limit  int
+	Peek   bool             // do not record that the entries were shown
+	Accept func([]Hit) bool // optional; discard hits before recording them if false
 }
 
 // Hit is one entry that fits the work.
@@ -90,6 +92,9 @@ func (s *Store) Recall(ctx context.Context, r RecallRequest) (string, []Hit, err
 					hits[i].Recheck = append(hits[i].Recheck, f.Path)
 				}
 			}
+		}
+		if len(hits) > 0 && r.Accept != nil && !r.Accept(hits) {
+			hits = nil
 		}
 		if r.Peek || s.ReadOnly || len(hits) == 0 {
 			return nil
@@ -202,8 +207,15 @@ func (s *Store) Feedback(ctx context.Context, recallID string, verdicts map[int6
 			if old == v {
 				continue // a retry
 			}
-			if old != "" {
+			// The author may find that a note which convinced the reviewer was
+			// wrong. No other verdict changes.
+			if old != "" && v != Wrong {
 				return refuse("entry %d already has the verdict %q in this recall", id, old)
+			}
+			if old == Used {
+				if _, err := tx.ExecContext(ctx, "UPDATE entries SET used = used - 1 WHERE id = ?", id); err != nil {
+					return err
+				}
 			}
 			if _, err := tx.ExecContext(ctx, "UPDATE shown SET verdict = ? WHERE recall_id = ? AND entry_id = ?", v, recallID, id); err != nil {
 				return err

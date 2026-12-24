@@ -232,7 +232,15 @@ func TestFeedbackIsAllOrNothing(t *testing.T) {
 		t.Errorf("a refused feedback was recorded: %+v", st)
 	}
 	e.run(0, "feedback", r.RecallID, "--used", id)
-	e.run(2, "feedback", r.RecallID, "--wrong", id)
+	e.run(2, "feedback", r.RecallID, "--irrelevant", id)
+	// The author can still say that the note misled the reviewer.
+	e.run(0, "feedback", r.RecallID, "--wrong", id)
+	if st := e.run(0, "stats"); st.Reported != 1 || st.Used != 0 || st.Wrong != 1 {
+		t.Errorf("stats = %+v", st)
+	}
+	if _, out, _ := e.raw("show", id, "--format", "text"); !strings.Contains(out, "helped 0 times") {
+		t.Errorf("show = %s", out)
+	}
 }
 
 func TestLearnNeedsProofAndRefusesPrivateText(t *testing.T) {
@@ -339,12 +347,14 @@ func TestImportLessonsOnce(t *testing.T) {
 		block("l3", "Seen in another place", "alpha", "- **Also seen:** 2026-11-02, gamma (#4): again\n- **Used:** 0\n")+
 		block("l4", "Holds an address", "gamma", "- **Used:** 0\n")+
 		block("l5", "Mail kim@acme.io", "gamma", "- **Used:** 0\n"))
+	e.write(dir, "Reviewer False Positives.md", "# FP\n\n### Reports an impossible race\n#fp/concurrency · alpha · 2026-06-01 · codex ^fp1\n"+
+		"- **Why it's wrong:** the order\n- **Tell:** write the step order\n- **Seen:** 3\n")
 	e.write(dir, "Archive.md", "# Archived\n\n"+block("l6", "Retired", "alpha", "- **Used:** 0\n"))
 	r := e.run(0, "import-lessons", "--dir", dir)
-	if r.Imported != 4 || fmt.Sprint(r.Everywhere) != "2" || len(r.Skipped) != 1 || r.Skipped["l5"] == "" {
+	if r.Imported != 5 || fmt.Sprint(r.Everywhere) != "3" || len(r.Skipped) != 1 || r.Skipped["l5"] == "" {
 		t.Fatalf("import = %+v", r)
 	}
-	if r := e.run(0, "import-lessons", "--dir", dir); r.Imported != 0 || r.Existing != 4 {
+	if r := e.run(0, "import-lessons", "--dir", dir); r.Imported != 0 || r.Existing != 5 {
 		t.Errorf("second import = %+v", r)
 	}
 	code, out, _ := e.raw("show", "3", "--format", "text")
@@ -527,6 +537,20 @@ func TestRecallFindsCodeNames(t *testing.T) {
 	}
 	if r := e.run(0, "recall", "--dir", a, "--task", "rename parseHeader"); len(r.Entries) != 0 {
 		t.Errorf("another name matched: %+v", r)
+	}
+}
+
+// A brief can be long; the words that matter may come last.
+func TestRecallReadsAWholeBrief(t *testing.T) {
+	e := newEnv(t)
+	a, _ := e.repo("alpha")
+	id := e.lesson(a, "Webhook retries deliver the same event twice")
+	var brief strings.Builder
+	for i := range 200 {
+		fmt.Fprintf(&brief, "word%d ", i)
+	}
+	if r := e.run(0, "recall", "--dir", a, "--task", brief.String()+"webhook retries"); r.ids() != fmt.Sprint(id) {
+		t.Errorf("recall = %+v", r)
 	}
 }
 

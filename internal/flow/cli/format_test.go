@@ -12,7 +12,6 @@ import (
 	"github.com/TysonLabs/agentctl/internal/flow/agent"
 	"github.com/TysonLabs/agentctl/internal/flow/branch"
 	"github.com/TysonLabs/agentctl/internal/flow/coderabbit"
-	"github.com/TysonLabs/agentctl/internal/flow/lessons"
 	"github.com/TysonLabs/agentctl/internal/flow/pr"
 	"github.com/TysonLabs/agentctl/internal/flow/ship"
 	"github.com/TysonLabs/agentctl/internal/flow/worktree"
@@ -57,8 +56,8 @@ func TestFormatFlagOnEverySubcommand(t *testing.T) {
 	for _, path := range paths {
 		t.Run(path, func(t *testing.T) {
 			args := strings.Fields(path)
-			// These commands print Markdown or forward a child's streams.
-			nonJSON := path == "lessons brief" || path == "lock run"
+			// This command forwards a child's streams.
+			nonJSON := path == "lock run"
 			wantError := "must be json or text"
 			if nonJSON {
 				wantError = "not defined"
@@ -158,35 +157,6 @@ func TestFormatResultsForIssue61(t *testing.T) {
 	if code != 0 || !strings.HasPrefix(out, "worktree new: created (exit 0)\n") ||
 		!strings.Contains(out, "\nbranch: feat/text\n") {
 		t.Errorf("new worktree text: exit %d, stdout %q, stderr %q", code, out, stderr)
-	}
-}
-
-// Without --format, and with --format json, the output is the same bytes.
-func TestJSONUnchangedWithoutFormat(t *testing.T) {
-	dir := lessonsFixture(t)
-	t.Setenv("AGENTFLOW_LESSONS_DIR", dir)
-	for _, args := range [][]string{
-		{"lessons", "stats"},
-		{"lessons", "retire", "--today", "2027-01-01"},
-	} {
-		c1, plain, _ := run(t, args...)
-		c2, asJSON, _ := run(t, append(args, "--format", "json")...)
-		c3, text, _ := run(t, append(args, "--format", "text")...)
-		if plain != asJSON || c1 != c2 || c1 != c3 || !json.Valid([]byte(plain)) {
-			t.Errorf("%v: --format json changed the output or exit (%d %d %d)\n%s\n%s", args, c1, c2, c3, plain, asJSON)
-		}
-		if json.Valid([]byte(text)) || !strings.HasPrefix(text, strings.Join(args[:2], " ")+": ok (exit 0)\n") {
-			t.Errorf("%v --format text: %q", args, text)
-		}
-	}
-	want := "{\n  \"lessons\": 1,\n  \"inbox\": 0,\n  \"archived\": 0,\n  \"used_zero\": 0,\n  \"misled_nonzero\": 0,\n" +
-		"  \"retire_candidates\": 0,\n  \"retire_kept_linked\": 0,\n  \"false_positives\": 0\n}\n"
-	if _, out, _ := run(t, "lessons", "stats"); out != want {
-		t.Errorf("lessons stats JSON changed:\n%s", out)
-	}
-	code, out, _ := run(t, "lessons", "bump", "--used", "l1", "--format", "text")
-	if code != 0 || out != "lessons bump: ok (exit 0)\nchanges: 1\n- l1 Used 2 -> 3 (Concurrency.md)\n" {
-		t.Errorf("bump text: exit %d %q", code, out)
 	}
 }
 
@@ -386,10 +356,6 @@ func TestTextRenderers(t *testing.T) {
 			"worktree sweep: error (exit 3)\ninto: origin/main\nremovable: 1\nremoved: 1\npruned_stale_records: 1\nfreed_bytes: 9\n" +
 				"- [removed] /a\n    branch: a\n    owner: unknown\n    freed_bytes: 9\n    branch_deleted: true\n    remote_deleted: false\n- [error] /b\n    owner: unknown\n    error: git failed\n" +
 				"- stale records (directory gone):\n- [pruned] /gone\n    branch: g\n    owner: job-2\n- [stale, locked (prune keeps it)] /locked\n    owner: unknown\n"},
-		{"lessons retire", retireText([]lessons.Candidate{{Lesson: lessons.Lesson{ID: "l2", Title: "T", File: "X.md"}, Reason: "unused", Linked: true}}, false),
-			"lessons retire: ok (exit 0)\napplied: false\ncandidates: 1\n- l2 T: unused (X.md) [kept: linked from principles]\n"},
-		{"lessons stats", statsText(lessons.Stats{Lessons: 5, Inbox: 2}),
-			"lessons stats: ok (exit 0)\nlessons: 5\ninbox: 2\narchived: 0\nused_zero: 0\nmisled_nonzero: 0\nretire_candidates: 0\nretire_kept_linked: 0\nfalse_positives: 0\n"},
 		{"thread replies", waitText(pr.Result{Status: pr.StatusClean, OpenThreads: []pr.Thread{{ID: "PRRT_2", Path: "p", Replies: &two, Body: &body}}}, 0),
 			"pr wait: clean (exit 0)\npr: 0\nopen_threads: 1\nattempts: 0\nduration_s: 0\n- PRRT_2 p\n    replies: 2\n    b\n"},
 	}
