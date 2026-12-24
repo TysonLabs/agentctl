@@ -45,7 +45,8 @@ error · 2 not deployed (--once) · 3 version unreadable · 124 timeout
 
 announce: post a verified deploy to the service's Slack channel, once per
 service.env and commit. The channel is an incoming webhook, set up once with
-agentcfg (a person runs it; it keeps the webhook in the Keychain):
+agentcfg (a person runs it; it keeps the webhook in the Keychain). Add the
+service first, then copy the webhook URL and run:
 
   pbpaste | agentcfg announce myservice --channel "#myservice-releases" --webhook
 
