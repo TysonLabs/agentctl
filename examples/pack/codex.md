@@ -1,0 +1,1 @@
+**First:** if you were started with a review brief, or as another agent's reviewer, do only what the brief asks and stop. Do not load the shipping skill, start other agents, commit, push or open a pull request.

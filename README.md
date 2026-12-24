@@ -1224,6 +1224,39 @@ read-only guarantee, and it belongs on no agent allowlist. Exit codes: 0 ok · 1
   readable by `/usr/bin/security` without a prompt, so a process running as you can still read
   them on purpose; deny `security find-generic-password` in agent permissions if that matters.
 
+## agentsetup (companion binary): one pack of instructions and skills for every harness
+
+```sh
+go install github.com/TysonLabs/agentctl/cmd/agentsetup@latest
+agentsetup plan --pack ~/src/my-pack     # what would change; writes nothing
+agentsetup apply --pack ~/src/my-pack    # install; later runs remember the folder
+agentsetup status                        # files edited or missing since
+agentsetup remove                        # delete what it installed
+```
+
+A **pack** is a folder, best kept in your own private repository: `pack.toml`,
+`instructions.md` and `skills/<name>/SKILL.md`. [`examples/pack`](examples/pack) is a small one
+to copy.
+
+| Harness | Instructions | Skills |
+|---|---|---|
+| `claude` | `~/.claude/CLAUDE.md` (or `$CLAUDE_CONFIG_DIR`) | `~/.claude/skills/` |
+| `codex` | `~/.codex/AGENTS.md` (or `$CODEX_HOME`) | `~/.agents/skills/` (other harnesses may read it too) |
+
+- **Per harness.** `[targets.<name>]` turns a harness on. `prepend = "FILE"` puts text before the
+  shared instructions, for example to tell Codex that a review brief comes first.
+  `[skills.<name>] targets = [...]` limits a skill. `{{skills_dir}}` in any `.md` file becomes the
+  harness's skills folder. A harness whose folder does not exist is skipped.
+- **It overwrites only its own files.** It records a hash of each file it writes (in
+  `~/.local/state/agentsetup/`). A file it did not write, or one edited since, is a conflict, and
+  with any conflict nothing is written. Merge the edit into the pack, or name the file with
+  `--overwrite PATH`, which saves a copy first. An identical or empty file is taken over quietly.
+- **Symlinks are never followed** inside the harness folders or the pack.
+- **Not covered:** settings, permissions, hooks and agent roles. One pack at a time.
+
+Exit codes: 0 done or in sync · 1 error · 2 conflicts, nothing written · 10 `plan` has changes,
+or `status` found drift. agentsetup is for a person: keep it off agent allowlists.
+
 ## Non-goals
 
 Color/TTY niceties, retries, response caching, `--json` listing output, shell completions,
