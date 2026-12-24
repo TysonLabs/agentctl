@@ -1,0 +1,11 @@
+# An example pack: copy this folder into your own (private) repository.
+name = "example"
+
+[targets.claude]
+
+[targets.codex]
+prepend = "codex.md"
+
+# A skill goes to every target unless it lists some:
+# [skills.my-claude-skill]
+# targets = ["claude"]

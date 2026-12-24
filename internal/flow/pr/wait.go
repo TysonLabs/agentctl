@@ -9,6 +9,10 @@
 // to thread replies) and the "CodeRabbit" commit status (it can stay PENDING
 // after the review is done). A clean round posts no review object at all.
 //
+// The summary can name the head before the round's inline threads are all
+// posted (#56), so its result counts only once the comment has been unchanged
+// for Options.Settle. A later edit of the comment only delays the answer.
+//
 // All GitHub access goes through the gh CLI, so agentflow holds no tokens.
 package pr
 
@@ -22,6 +26,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/TysonLabs/agentctl/internal/flow/render"
 )
 
 // Status is the outcome of one wait. Every wait ends in exactly one.
@@ -33,7 +39,7 @@ const (
 	StatusSkipped     Status = "skipped"      // review skipped (draft, non-default base, paused)
 	StatusRateLimited Status = "rate_limited" // CodeRabbit is rate-limited for this PR
 	StatusClosed      Status = "closed"       // PR closed or merged before its head was reviewed
-	StatusWaiting     Status = "waiting"      // --once: head not reviewed yet
+	StatusWaiting     Status = "waiting"      // --once: head not reviewed or its summary has not settled yet
 	StatusGHError     Status = "gh_error"     // gh failed on the first check (bad repo, PR, auth)
 	StatusTimeout     Status = "timeout"      // head never reviewed before the deadline
 	StatusInterrupted Status = "interrupted"  // the caller's context was cancelled
@@ -48,7 +54,9 @@ type Options struct {
 	PR       int           // pull request number
 	Timeout  time.Duration // overall deadline (ignored with Once)
 	Interval time.Duration // delay between checks
+	Settle   time.Duration // how long the summary comment must be unchanged before its result counts
 	Once     bool          // check once instead of waiting
+	Bodies   bool          // add each open thread's full first comment and reply count
 	GH       GH
 }
 
@@ -60,6 +68,12 @@ type Thread struct {
 	Line    int    `json:"line,omitempty"`
 	URL     string `json:"url,omitempty"`
 	Excerpt string `json:"excerpt"`
+	// Set only with Options.Bodies. Body is the first comment, sanitized
+	// (control characters escaped) and capped at MaxBodyRunes; Replies counts
+	// the comments after it.
+	Body          *string `json:"body,omitempty"`
+	BodyTruncated bool    `json:"body_truncated,omitempty"`
+	Replies       *int    `json:"replies,omitempty"`
 }
 
 // Result is the machine-readable summary.
@@ -83,7 +97,14 @@ var (
 	skippedRe    = regexp.MustCompile(`(?i)Review skipped|Auto reviews are disabled|Review paused`)
 	rateRe       = regexp.MustCompile(`(?i)Rate limit exceeded|rate limited`)
 	coveredRe    = regexp.MustCompile(`"coveredCommitId":"([0-9a-f]{40})"|between [0-9a-f]{40} and ([0-9a-f]{40})`)
-	summaryRe    = regexp.MustCompile(`(?i)walkthrough|coveredCommitId|review in progress|Review skipped|summarize by coderabbit|Rate limit exceeded|rate limited by coderabbit`)
+	// A `@coderabbitai review` command gets its own bot reply, marked as a
+	// command invocation. It reads "Review triggered." while the requested
+	// review runs and is edited to "Review finished." when it ends. The
+	// summary comment keeps its "Review skipped" banner meanwhile, because
+	// CodeRabbit posts it before (or regardless of) the command.
+	commandReplyRe    = regexp.MustCompile(`CodeRabbit review command invocation`)
+	reviewTriggeredRe = regexp.MustCompile(`(?m)^\s*Review triggered\.`)
+	summaryRe         = regexp.MustCompile(`(?i)walkthrough|coveredCommitId|review in progress|Review skipped|summarize by coderabbit|Rate limit exceeded|rate limited by coderabbit`)
 )
 
 const reReview = "comment `@coderabbitai review` on the PR"
@@ -93,6 +114,8 @@ type snapshot struct {
 	head, state, base string
 	draft             bool
 	summary           string
+	summaryUpdated    time.Time // GitHub's updated_at of the summary comment
+	triggered         bool      // the latest review-command reply still says "Review triggered."
 	threads           []Thread
 	threadsComplete   bool
 }
@@ -140,7 +163,7 @@ func Wait(ctx context.Context, o Options) Result {
 			res.Error = err.Error() // transient: keep waiting
 		default:
 			res.Error = ""
-			if s, next, done := verdict(snap, &res); done {
+			if s, next, done := verdict(snap, &res, o.Settle); done {
 				return finish(s, next, "")
 			}
 		}
@@ -158,7 +181,7 @@ func Wait(ctx context.Context, o Options) Result {
 }
 
 // verdict fills res from snap and reports whether the wait is over.
-func verdict(snap snapshot, res *Result) (Status, string, bool) {
+func verdict(snap snapshot, res *Result, settle time.Duration) (Status, string, bool) {
 	res.Head = snap.head
 	covered := map[string]bool{}
 	for _, m := range coveredRe.FindAllStringSubmatch(snap.summary, -1) {
@@ -168,6 +191,9 @@ func verdict(snap snapshot, res *Result) (Status, string, bool) {
 	}
 	inProgress := inProgressRe.MatchString(snap.summary)
 	if covered[snap.head] && !inProgress {
+		if settle > 0 && time.Since(snap.summaryUpdated) < settle {
+			return "", "", false // the round's inline threads may still be arriving
+		}
 		complete := snap.threadsComplete
 		res.OpenThreads, res.ThreadsComplete = snap.threads, &complete
 		if len(snap.threads) > 0 || !snap.threadsComplete {
@@ -183,6 +209,11 @@ func verdict(snap snapshot, res *Result) (Status, string, bool) {
 	}
 	if rateRe.MatchString(snap.summary) {
 		return StatusRateLimited, "wait the time stated in the CodeRabbit summary comment, then " + reReview, true
+	}
+	if snap.triggered {
+		// A requested review is running: the skip banner (or the draft
+		// state) is from before the command. Wait for its result.
+		return "", "", false
 	}
 	if snap.draft || skippedRe.MatchString(snap.summary) {
 		return StatusSkipped, reReview + " (or mark the PR ready for review)", true
@@ -215,7 +246,8 @@ func read(ctx context.Context, o Options) (snapshot, error) {
 		User struct {
 			Login string `json:"login"`
 		} `json:"user"`
-		Body string `json:"body"`
+		Body      string    `json:"body"`
+		UpdatedAt time.Time `json:"updated_at"`
 	}
 	if err := json.Unmarshal(out, &pages); err != nil {
 		return snap, fmt.Errorf("gh api issue comments: %w", err)
@@ -223,25 +255,33 @@ func read(ctx context.Context, o Options) (snapshot, error) {
 	for _, page := range pages {
 		for _, c := range page {
 			// The bot keeps one summary comment and edits it; take the last match.
-			if strings.EqualFold(c.User.Login, "coderabbitai[bot]") && summaryRe.MatchString(c.Body) {
-				snap.summary = c.Body
+			if !strings.EqualFold(c.User.Login, "coderabbitai[bot]") {
+				continue
+			}
+			if commandReplyRe.MatchString(c.Body) {
+				// Comments come oldest first: the last reply is the latest command.
+				snap.triggered = reviewTriggeredRe.MatchString(c.Body)
+				continue
+			}
+			if summaryRe.MatchString(c.Body) {
+				snap.summary, snap.summaryUpdated = c.Body, c.UpdatedAt
 			}
 		}
 	}
 
 	owner, name, _ := strings.Cut(o.Repo, "/")
 	// --paginate follows reviewThreads by $endCursor; --slurp returns every page.
-	out, err = o.GH(ctx, "api", "graphql", "--paginate", "--slurp", "-F", "o="+owner, "-F", "n="+name, "-F", fmt.Sprintf("p=%d", o.PR), "-f", "query="+threadsQuery)
+	out, err = o.GH(ctx, "api", "graphql", "--paginate", "--slurp", "-f", "o="+owner, "-f", "n="+name, "-F", fmt.Sprintf("p=%d", o.PR), "-f", "query="+threadsQuery)
 	if err != nil {
 		return snap, err
 	}
-	snap.threads, snap.threadsComplete, err = parseThreads(out)
+	snap.threads, snap.threadsComplete, err = parseThreads(out, o.Bodies)
 	return snap, err
 }
 
 const threadsQuery = `query($o:String!,$n:String!,$p:Int!,$endCursor:String){repository(owner:$o,name:$n){pullRequest(number:$p){` +
 	`reviewThreads(first:100,after:$endCursor){pageInfo{hasNextPage endCursor} nodes{id isResolved ` +
-	`comments(first:1){nodes{author{login} path line originalLine url body}}}}}}}`
+	`comments(first:1){totalCount nodes{author{login} path line originalLine url body}}}}}}}`
 
 // threadsPage is one page of the reviewThreads query.
 type threadsPage struct {
@@ -256,7 +296,8 @@ type threadsPage struct {
 						ID         string `json:"id"`
 						IsResolved bool   `json:"isResolved"`
 						Comments   struct {
-							Nodes []struct {
+							TotalCount int `json:"totalCount"`
+							Nodes      []struct {
 								Author struct {
 									Login string `json:"login"`
 								} `json:"author"`
@@ -279,7 +320,7 @@ type threadsPage struct {
 
 // parseThreads reads gh's slurped pages (a JSON array) or a single page,
 // and reports whether the last page says there are no more threads.
-func parseThreads(out []byte) ([]Thread, bool, error) {
+func parseThreads(out []byte, bodies bool) ([]Thread, bool, error) {
 	var pages []threadsPage
 	if trimmed := bytes.TrimSpace(out); len(trimmed) > 0 && trimmed[0] == '[' {
 		if err := json.Unmarshal(trimmed, &pages); err != nil {
@@ -322,6 +363,12 @@ func parseThreads(out []byte) ([]Thread, bool, error) {
 			} else if c.OriginalLine != nil {
 				t.Line = *c.OriginalLine // an outdated thread keeps its original line
 			}
+			if bodies {
+				body, truncated := SafeBody(c.Body)
+				t.Body, t.BodyTruncated = &body, truncated
+				replies := max(n.Comments.TotalCount-1, 0)
+				t.Replies = &replies
+			}
 			threads = append(threads, t)
 		}
 		complete = !rt.PageInfo.HasNextPage
@@ -350,12 +397,27 @@ func excerpt(body string) string {
 	return s
 }
 
+// MaxBodyRunes caps a comment body in agentflow's output (JSON and text).
+const MaxBodyRunes = 16000
+
+// SafeBody prepares untrusted comment text for output: control characters
+// and bidi overrides escaped (render.Block), then capped at MaxBodyRunes with
+// a note. It reports whether the body was cut.
+func SafeBody(body string) (string, bool) {
+	return render.Cap(render.Block(body), MaxBodyRunes)
+}
+
 // GHCLI returns a GH that runs the gh binary at bin.
-func GHCLI(bin string, perCall time.Duration) GH {
+func GHCLI(bin string, perCall time.Duration) GH { return GHCLIIn(bin, "", perCall) }
+
+// GHCLIIn is GHCLI run in dir ("" = the current directory), for gh calls
+// that read the repository from the directory's git remotes.
+func GHCLIIn(bin, dir string, perCall time.Duration) GH {
 	return func(ctx context.Context, args ...string) ([]byte, error) {
 		cctx, cancel := context.WithTimeout(ctx, perCall)
 		defer cancel()
 		cmd := exec.CommandContext(cctx, bin, args...)
+		cmd.Dir = dir
 		cmd.WaitDelay = time.Second
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &stdout, &stderr

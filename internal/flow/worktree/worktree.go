@@ -1,12 +1,15 @@
 // Package worktree removes finished git worktrees safely: only after
 // proving the branch is merged, the tree has no work that would be lost,
 // and nobody is using it. It never forces anything. Ignored files (build
-// output such as target/) are deleted with the worktree; untracked or
-// modified files make it refuse.
+// output such as target/) are deleted with the worktree, and so are untracked
+// files under .claude/ (agent scratch: briefs, notes); any other untracked or
+// modified file makes it refuse.
 //
-// Merge proof is either "the branch tip is contained in the fetched
-// target branch" or "GitHub shows a merged PR whose head is exactly this
-// tip" (squash and rebase merges leave no ancestry).
+// Merge proof is either "GitHub shows a merged PR whose head branch and
+// head are exactly this branch and tip" (into whatever base that PR has;
+// squash and rebase merges leave no ancestry), or, only when the caller
+// names the target explicitly (--into), "the tip is contained in the
+// fetched target branch". It never guesses a target branch.
 package worktree
 
 import (
@@ -25,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // Worktree is one entry of `git worktree list --porcelain`.
@@ -35,6 +39,7 @@ type Worktree struct {
 	Locked     bool
 	LockReason string
 	Main       bool // the repository's main working tree
+	Bare       bool // a bare repository's entry: no working tree
 }
 
 // Env holds the external commands, so tests can substitute them.
@@ -42,6 +47,8 @@ type Env struct {
 	Git  string // default "git"
 	GH   string // default "gh"; "" after defaults means unavailable
 	Lsof string // default "lsof"
+	// GHTimeout bounds each gh call (default DefaultGHTimeout).
+	GHTimeout time.Duration
 }
 
 func (e Env) withDefaults() Env {
@@ -94,6 +101,10 @@ func List(ctx context.Context, env Env, dir string) ([]Worktree, error) {
 		case "branch":
 			if cur != nil {
 				cur.Branch = strings.TrimPrefix(val, "refs/heads/")
+			}
+		case "bare":
+			if cur != nil {
+				cur.Bare = true
 			}
 		case "locked":
 			if cur != nil {
@@ -148,13 +159,53 @@ func canonical(p string) string {
 	}
 }
 
-// Target is the branch merges are checked against, e.g. "origin/main".
+// Target is the branch merges are checked against by ancestry, e.g.
+// "origin/main". Branch is "" when the caller named none (--into absent):
+// then only a merged PR proves a merge. Default is origin's HEAD branch,
+// used only to protect it from deletion, never to judge "merged".
 type Target struct {
-	Remote string
-	Branch string
+	Remote  string
+	Branch  string
+	Default string
 }
 
-func (t Target) Ref() string { return t.Remote + "/" + t.Branch }
+// Ref is "REMOTE/BRANCH", or "" when no target branch was named.
+func (t Target) Ref() string {
+	if t.Branch == "" {
+		return ""
+	}
+	return t.Remote + "/" + t.Branch
+}
+
+// ResolveTarget is the target for done and sweep: the --into branch if
+// given, else none (Branch "") on origin. Either way Default is origin's
+// current HEAD branch, used only to protect it from deletion.
+func ResolveTarget(ctx context.Context, env Env, dir, into string) (Target, error) {
+	env = env.withDefaults()
+	t := Target{Remote: "origin"}
+	if into != "" {
+		var err error
+		if t, err = DefaultTarget(ctx, env, dir, into); err != nil {
+			return Target{}, err
+		}
+	}
+	out, err := run(ctx, dir, env.Git, "ls-remote", "--symref", "origin", "HEAD")
+	if err != nil {
+		return Target{}, fmt.Errorf("%w: resolve origin's default branch for deletion protection: %v", ErrRemote, err)
+	}
+	for _, line := range nonEmptyLines(out) {
+		if rest, ok := strings.CutPrefix(line, "ref: refs/heads/"); ok {
+			if branch, ref, ok := strings.Cut(rest, "\t"); ok && branch != "" && ref == "HEAD" {
+				t.Default = branch
+				break
+			}
+		}
+	}
+	if t.Default == "" {
+		return Target{}, fmt.Errorf("%w: cannot tell origin's default branch from `git ls-remote --symref origin HEAD`; refusing because it could be deleted", ErrRemote)
+	}
+	return t, nil
+}
 
 // DefaultTarget is origin's HEAD branch (origin/main), or the one named.
 func DefaultTarget(ctx context.Context, env Env, dir, into string) (Target, error) {
@@ -185,9 +236,13 @@ func DefaultTarget(ctx context.Context, env Env, dir, into string) (Target, erro
 	return Target{Remote: remote, Branch: branch}, nil
 }
 
-// Fetch updates the target branch's remote-tracking ref.
+// Fetch updates the target branch's remote-tracking ref (nothing to do
+// without a target branch).
 func Fetch(ctx context.Context, env Env, dir string, t Target) error {
 	env = env.withDefaults()
+	if t.Branch == "" {
+		return nil
+	}
 	_, err := run(ctx, dir, env.Git, "fetch", "--quiet", t.Remote, "+refs/heads/"+t.Branch+":refs/remotes/"+t.Ref())
 	return err
 }
@@ -198,12 +253,33 @@ type Check struct {
 	Branch    string   `json:"branch,omitempty"`
 	Head      string   `json:"head"`
 	OK        bool     `json:"ok"`
-	MergedVia string   `json:"merged_via,omitempty"` // "contained in origin/main" or "PR #123"
+	MergedVia string   `json:"merged_via,omitempty"` // "PR #123 into development" or "contained in origin/main"
 	Refusals  []string `json:"refusals,omitempty"`
 	Prunable  bool     `json:"prunable,omitempty"` // directory gone: only a stale record is left
 	// KeepBranch says why the branch survives removal ("" = it is deleted).
 	KeepBranch string `json:"keep_branch,omitempty"`
+	// The PR found for the branch: the merged proof, else the one that
+	// explains the refusal (open, closed, or merged at another head).
+	PRNumber int    `json:"pr_number,omitempty"`
+	PRState  string `json:"pr_state,omitempty"`
+	PRBase   string `json:"pr_base,omitempty"`
+	// PRError says why GitHub could not be checked (gh missing, failed or
+	// timed out). It never counts as a pass.
+	PRError string `json:"pr_error,omitempty"`
+	// Owner is the recorded creator (worktree new / adopt); "" = unknown.
+	Owner string `json:"owner,omitempty"`
+	// ScratchFiles are untracked files under .claude/ (agent briefs and
+	// notes, paths relative to the worktree). They do not block removal and
+	// are deleted with the worktree.
+	ScratchFiles []string `json:"scratch_files,omitempty"`
+
+	prProof    bool   // PRNumber is a merged PR with exactly this branch and head
+	prHeadRepo string // that PR's head repository (owner/name), "" = unknown
 }
+
+// ErrRemote means the remote could not be read (an external-command error,
+// not a usage error).
+var ErrRemote = errors.New("remote unavailable")
 
 // ErrRefused means safety changed after Inspect and removal was not attempted.
 var ErrRefused = errors.New("worktree removal refused")
@@ -212,7 +288,7 @@ var ErrRefused = errors.New("worktree removal refused")
 // target must have been fetched already.
 func Inspect(ctx context.Context, env Env, w Worktree, t Target) (Check, error) {
 	env = env.withDefaults()
-	c := Check{Path: w.Path, Branch: w.Branch, Head: w.Head, KeepBranch: keepBranch(w.Branch, t)}
+	c := Check{Path: w.Path, Branch: w.Branch, Head: w.Head, KeepBranch: keepBranch(w.Branch, t, "")}
 	refuse := func(format string, a ...any) { c.Refusals = append(c.Refusals, fmt.Sprintf(format, a...)) }
 
 	if w.Main {
@@ -234,58 +310,121 @@ func Inspect(ctx context.Context, env Env, w Worktree, t Target) (Check, error) 
 	if err != nil {
 		return c, err
 	}
-	if lines := nonEmptyLines(dirty); len(lines) > 0 {
-		refuse("%d modified or untracked file(s) would be lost, e.g. %s", len(lines), strings.TrimSpace(lines[0]))
-	}
-	nested, err := nestedWorktrees(ctx, env, w.Path)
+	root, err := os.OpenRoot(w.Path)
 	if err != nil {
 		return c, err
 	}
-	if len(nested) > 0 {
-		refuse("contains registered worktree(s) that would be deleted: %s", strings.Join(nested, ", "))
+	defer root.Close()
+	var lost []string
+	for _, l := range nonEmptyLines(dirty) {
+		if f, ok := scratchFile(l); ok {
+			fi, err := root.Lstat(filepath.FromSlash(f))
+			switch {
+			case err == nil && fi.Mode().IsRegular():
+				c.ScratchFiles = append(c.ScratchFiles, f)
+			case err == nil, errors.Is(err, fs.ErrNotExist):
+				lost = append(lost, l)
+			default:
+				return c, err
+			}
+		} else {
+			lost = append(lost, l)
+		}
 	}
-	subs, err := initializedSubmodules(ctx, env, w.Path)
+	if len(lost) > 0 {
+		refuse("%d modified or untracked file(s) would be lost, e.g. %s", len(lost), strings.TrimSpace(lost[0]))
+	}
+	contained, err := containedRefusals(ctx, env, w.Path)
 	if err != nil {
 		return c, err
 	}
-	if len(subs) > 0 {
-		refuse("contains initialized submodule(s), which git cannot remove without --force: %s", strings.Join(subs, ", "))
-	}
-	repos, err := nestedRepositories(w.Path, append(append([]string(nil), nested...), subs...))
-	if err != nil {
-		return c, err
-	}
-	if len(repos) > 0 {
-		refuse("contains nested Git repository/repositories that would be deleted: %s", strings.Join(repos, ", "))
-	}
+	c.Refusals = append(c.Refusals, contained...)
 
-	targetHead, err := resolveCommit(ctx, env, w.Path, t.Ref())
-	if err != nil {
-		return c, fmt.Errorf("resolve fetched target %s: %w", t.Ref(), err)
-	}
-	via, err := mergeProof(ctx, env, w, t, targetHead)
-	if err != nil {
+	if err := mergeProof(ctx, env, w, t, &c); err != nil {
 		return c, err
 	}
-	if via == "" {
-		refuse("not merged: %s is not contained in %s and no merged PR has exactly this head", short(w.Head), t.Ref())
-	}
-	c.MergedVia = via
+	c.KeepBranch = keepBranch(w.Branch, t, c.PRBase)
 
 	// Keep this last so Remove's second Inspect leaves the smallest possible
 	// window for another process to enter after the in-use check.
-	users, err := cwdUsers(ctx, env, w.Path)
-	if err != nil {
-		refuse("cannot check whether a process is using it (%v)", err)
-	} else if len(users) > 0 {
-		verb := "has its working directory"
-		if len(users) > 1 {
-			verb = "have their working directories"
-		}
-		refuse("in use: %s %s inside", strings.Join(users, ", "), verb)
+	if users := inUseRefusal(ctx, env, w.Path); users != "" {
+		refuse("%s", users)
 	}
 	c.OK = len(c.Refusals) == 0
 	return c, nil
+}
+
+// scratchDir holds agent scratch (briefs, notes) that a finished worktree may
+// lose: Claude Code sessions write it, and it is never part of the change.
+const scratchDir = ".claude/"
+
+// scratchFile reports whether a `git status --porcelain` line is an untracked
+// regular-file candidate under scratchDir, and returns its path. Git quotes
+// paths containing spaces and other special characters, so decode its
+// C-style quoting before classifying the path. Inspect verifies the file type.
+// A directory entry ("?? dir/", e.g. a nested repository) never counts.
+func scratchFile(line string) (string, bool) {
+	f, ok := strings.CutPrefix(line, "?? ")
+	if !ok {
+		return "", false
+	}
+	if strings.HasPrefix(f, `"`) {
+		var err error
+		if f, err = strconv.Unquote(f); err != nil {
+			return "", false
+		}
+	}
+	if !strings.HasPrefix(f, scratchDir) || strings.HasSuffix(f, "/") ||
+		len(f) == len(scratchDir) || strings.Contains(f, "/../") || strings.HasSuffix(f, "/..") {
+		return "", false
+	}
+	return f, true
+}
+
+// containedRefusals lists what removing the tree at path would delete that
+// its git status does not show: registered worktrees, initialized
+// submodules and other Git repositories nested beneath it.
+func containedRefusals(ctx context.Context, env Env, path string) ([]string, error) {
+	var refusals []string
+	nested, err := nestedWorktrees(ctx, env, path)
+	if err != nil {
+		return nil, err
+	}
+	if len(nested) > 0 {
+		refusals = append(refusals, "contains registered worktree(s) that would be deleted: "+strings.Join(nested, ", "))
+	}
+	subs, err := initializedSubmodules(ctx, env, path)
+	if err != nil {
+		return nil, err
+	}
+	if len(subs) > 0 {
+		refusals = append(refusals, "contains initialized submodule(s), which git cannot remove without --force: "+strings.Join(subs, ", "))
+	}
+	repos, err := nestedRepositories(path, append(append([]string(nil), nested...), subs...))
+	if err != nil {
+		return nil, err
+	}
+	if len(repos) > 0 {
+		refusals = append(refusals, "contains nested Git repository/repositories that would be deleted: "+strings.Join(repos, ", "))
+	}
+	return refusals, nil
+}
+
+// inUseRefusal returns a refusal when a process has its working directory
+// inside path, or when that cannot be checked (fail closed).
+func inUseRefusal(ctx context.Context, env Env, path string) string {
+	users, err := cwdUsers(ctx, env, path)
+	if err != nil {
+		return fmt.Sprintf("cannot check whether a process is using it (%v)", err)
+	}
+	if len(users) == 0 {
+		return ""
+	}
+	verb := "has its working directory"
+	if len(users) > 1 {
+		verb = "have their working directories"
+	}
+	return fmt.Sprintf("in use: %s %s inside; leave it first (a Claude Code session: ExitWorktree or end it), then run done from the main checkout", strings.Join(users, ", "), verb)
 }
 
 func nestedWorktrees(ctx context.Context, env Env, root string) ([]string, error) {
@@ -452,64 +591,66 @@ func resolveCommit(ctx context.Context, env Env, dir, ref string) (string, error
 	return strings.TrimSpace(out), err
 }
 
-// mergeProof returns how the tip is known to be merged, or "".
-func mergeProof(ctx context.Context, env Env, w Worktree, t Target, targetHead string) (string, error) {
-	cmd := exec.CommandContext(ctx, env.Git, "merge-base", "--is-ancestor", w.Head, targetHead)
-	cmd.Dir = w.Path
-	err := cmd.Run()
-	var ee *exec.ExitError
-	switch {
-	case err == nil:
-		return "contained in " + t.Ref(), nil
-	case errors.As(err, &ee) && ee.ExitCode() == 1:
-		// Not an ancestor; maybe squash- or rebase-merged.
-	default:
-		return "", fmt.Errorf("git merge-base: %v", err)
-	}
-	pr, err := mergedPR(ctx, env, w.Path, t, w.Branch, w.Head)
-	if err != nil || pr.Number == "" {
-		return "", err
-	}
-	return "PR #" + pr.Number, nil
-}
-
-type prProof struct {
-	Number   string
-	HeadRepo string
-}
-
-// mergedPR returns a merged PR whose head is exactly branch@head, or an
-// empty proof (also when gh is unavailable or there is no branch).
-func mergedPR(ctx context.Context, env Env, dir string, t Target, branch, head string) (prProof, error) {
-	if branch == "" || env.GH == "" {
-		return prProof{}, nil
-	}
-	args := []string{"pr", "list", "--head", branch, "--base", t.Branch, "--state", "merged",
-		"--json", "number,headRefOid,headRepository", "--jq", `.[] | "\(.number) \(.headRefOid) \(.headRepository.nameWithOwner // "")"`}
-	repo, _, ok := githubRemote(ctx, env, dir, t.Remote)
-	if !ok {
-		out, err := run(ctx, dir, env.Git, "remote", "get-url", t.Remote)
+// mergeProof sets c.MergedVia (or adds the "not merged" refusal) and the
+// PR fields. A merged PR proves the merge into that PR's base, whatever the
+// base, when its head is w's head or contains it (prMergeProof). Ancestry
+// into a branch is checked only against an explicitly named target
+// (t.Branch). A gh failure is recorded in c.PRError and never proves
+// anything.
+func mergeProof(ctx context.Context, env Env, w Worktree, t Target, c *Check) error {
+	refuse := func(format string, a ...any) { c.Refusals = append(c.Refusals, fmt.Sprintf(format, a...)) }
+	var detail string
+	if w.Branch != "" {
+		proven, why, err := prMergeProof(ctx, env, w, t, c)
 		if err != nil {
-			return prProof{}, err
+			return err
 		}
-		repo = strings.TrimSpace(out)
+		if proven {
+			return nil
+		}
+		detail = why
 	}
-	args = append(args, "--repo", repo)
-	out, err := run(ctx, dir, env.GH, args...)
-	if err != nil {
-		return prProof{}, err
-	}
-	for _, line := range nonEmptyLines(out) {
-		fields := strings.Fields(line)
-		if len(fields) >= 2 && strings.EqualFold(fields[1], head) {
-			proof := prProof{Number: fields[0]}
-			if len(fields) >= 3 {
-				proof.HeadRepo = fields[2]
-			}
-			return proof, nil
+	if t.Branch != "" {
+		targetHead, err := resolveCommit(ctx, env, w.Path, t.Ref())
+		if err != nil {
+			return fmt.Errorf("resolve fetched target %s: %w", t.Ref(), err)
+		}
+		cmd := exec.CommandContext(ctx, env.Git, "merge-base", "--is-ancestor", w.Head, targetHead)
+		cmd.Dir = w.Path
+		err = cmd.Run()
+		var ee *exec.ExitError
+		switch {
+		case err == nil:
+			c.MergedVia = "contained in " + t.Ref()
+			return nil
+		case errors.As(err, &ee) && ee.ExitCode() == 1:
+			// Not an ancestor.
+		default:
+			return fmt.Errorf("git merge-base: %v", err)
 		}
 	}
-	return prProof{}, nil
+	// Not proven. Say why, naming the PR that explains it if there is one.
+	var why []string
+	if t.Branch != "" {
+		why = append(why, fmt.Sprintf("not merged: %s is not contained in %s", short(w.Head), t.Ref()))
+	} else {
+		why = append(why, "not merged")
+	}
+	switch {
+	case c.PRError != "":
+		why = append(why, "GitHub could not be checked for a merged PR ("+c.PRError+")")
+	case detail != "":
+		why = append(why, detail)
+	case w.Branch == "":
+		why = append(why, "a detached HEAD has no PR to check")
+	default:
+		why = append(why, fmt.Sprintf("GitHub has no merged PR from branch %s with head %s", w.Branch, short(w.Head)))
+	}
+	if t.Branch == "" {
+		why = append(why, "to prove the merge by ancestry instead, pass --into <branch> (no default branch is assumed)")
+	}
+	refuse("%s", strings.Join(why, "; "))
+	return nil
 }
 
 var scpRemoteRe = regexp.MustCompile(`^(?:[^@/]+@)?([^:/]+):/?(.+)$`)
@@ -552,22 +693,32 @@ var longLived = map[string]bool{
 	"dev": true, "staging": true, "production": true, "prod": true,
 }
 
-// keepBranch says why a branch must survive its worktree, or "".
-func keepBranch(branch string, t Target) string {
+// keepBranch says why a branch must survive its worktree, or "". prBase
+// is the base of the PR that proved the merge ("" = none).
+func keepBranch(branch string, t Target, prBase string) string {
 	lower := strings.ToLower(branch)
 	switch {
 	case branch == "":
 		return ""
-	case branch == t.Branch:
+	case branch == t.Branch, branch == prBase:
 		return "it is the merge target"
+	case branch == t.Default:
+		return "it is the remote's default branch"
 	case longLived[lower], strings.HasPrefix(lower, "release/"), strings.HasPrefix(lower, "hotfix/"):
 		return "it looks long-lived"
 	}
 	return ""
 }
 
+// cwdIgnored names processes that may sit in a worktree without using it.
+// Claude Code runs `caffeinate -i -t 300` in the session's directory and
+// starts a new one every 5 minutes while the session works, so a session
+// that merged from inside the worktree always had one there. caffeinate
+// holds no file in it, and removing its working directory harms nothing.
+var cwdIgnored = map[string]bool{"caffeinate": true}
+
 // cwdUsers lists processes ("name (pid N)") whose working directory is
-// inside dir.
+// inside dir, except the ones in cwdIgnored.
 func cwdUsers(ctx context.Context, env Env, dir string) ([]string, error) {
 	cmd := exec.CommandContext(ctx, env.Lsof, "-d", "cwd", "-Fpcn")
 	out, err := cmd.Output()
@@ -589,7 +740,7 @@ func cwdUsers(ctx context.Context, env Env, dir string) ([]string, error) {
 			name = line[1:]
 		case 'n':
 			p := line[1:]
-			if pid == self {
+			if pid == self || cwdIgnored[name] {
 				continue
 			}
 			if p == root || strings.HasPrefix(p, root+string(filepath.Separator)) ||
@@ -626,10 +777,12 @@ func Prune(ctx context.Context, env Env, repoDir string) error {
 
 // Removed reports what Remove did.
 type Removed struct {
-	FreedBytes    int64  `json:"freed_bytes"`
-	BranchDeleted bool   `json:"branch_deleted"`
-	RemoteDeleted bool   `json:"remote_deleted"`
-	Note          string `json:"note,omitempty"`
+	FreedBytes    int64 `json:"freed_bytes"`
+	BranchDeleted bool  `json:"branch_deleted"`
+	RemoteDeleted bool  `json:"remote_deleted"`
+	// ScratchDeleted lists the untracked .claude/ files deleted with it.
+	ScratchDeleted []string `json:"scratch_deleted,omitempty"`
+	Note           string   `json:"note,omitempty"`
 }
 
 // Remove deletes a worktree that Inspect passed, then its branches. It
@@ -667,6 +820,35 @@ func Remove(ctx context.Context, env Env, repoDir string, c Check, t Target, del
 	if !fresh.OK {
 		return r, fmt.Errorf("%w: safety changed after inspection: %s", ErrRefused, strings.Join(fresh.Refusals, "; "))
 	}
+	root, err := os.OpenRoot(c.Path)
+	if err != nil {
+		return r, err
+	}
+	defer root.Close()
+	// git worktree remove refuses untracked files, so delete the scratch the
+	// fresh inspection found. A file that appears after it still makes git
+	// refuse below.
+	for _, f := range fresh.ScratchFiles {
+		name := filepath.FromSlash(f)
+		p := filepath.Join(c.Path, name)
+		if !pathWithin(c.Path, p) {
+			return r, fmt.Errorf("%w: scratch path %s escapes the worktree", ErrRefused, f)
+		}
+		fi, err := root.Lstat(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return r, err
+		}
+		if !fi.Mode().IsRegular() {
+			return r, fmt.Errorf("%w: scratch path %s is not a file", ErrRefused, f)
+		}
+		if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return r, err
+		}
+		r.ScratchDeleted = append(r.ScratchDeleted, f)
+	}
 	if _, err := run(ctx, repoDir, env.Git, "worktree", "remove", c.Path); err != nil {
 		return r, err
 	}
@@ -674,8 +856,8 @@ func Remove(ctx context.Context, env Env, repoDir string, c Check, t Target, del
 	if c.Branch == "" {
 		return r, nil
 	}
-	if c.KeepBranch != "" || keepBranch(c.Branch, t) != "" {
-		r.addNote("branch " + c.Branch + " kept: " + keepBranch(c.Branch, t))
+	if keep := firstNonEmpty(fresh.KeepBranch, c.KeepBranch); keep != "" {
+		r.addNote("branch " + c.Branch + " kept: " + keep)
 		return r, nil
 	}
 	if branchWorktree, err := worktreeForBranch(ctx, env, repoDir, c.Branch); err != nil {
@@ -697,16 +879,17 @@ func Remove(ctx context.Context, env Env, repoDir string, c Check, t Target, del
 	}
 	// A remote branch goes only when it was the head of a merged PR: being
 	// contained in the target proves nothing about whether others use it.
-	pr, err := mergedPR(ctx, env, repoDir, t, c.Branch, c.Head)
-	if err != nil {
-		r.addNote("remote branch kept: " + err.Error())
+	// fresh is the re-inspection just before removal, so its PR proof is
+	// the latest GitHub answer.
+	if !fresh.prProof {
+		why := "no merged PR has it as head"
+		if fresh.PRError != "" {
+			why = "GitHub could not be checked (" + fresh.PRError + ")"
+		}
+		r.addNote("remote branch kept: " + why)
 		return r, nil
 	}
-	if pr.Number == "" {
-		r.addNote("remote branch kept: no merged PR has it as head")
-		return r, nil
-	}
-	if repo, _, ok := githubRemote(ctx, env, repoDir, t.Remote); ok && !prHeadMatchesRemote(pr.HeadRepo, repo) {
+	if repo, _, ok := githubRemote(ctx, env, repoDir, t.Remote); ok && !prHeadMatchesRemote(fresh.prHeadRepo, repo) {
 		r.addNote("remote branch kept: merged PR head belongs to a different or unknown repository")
 		return r, nil
 	}
@@ -770,6 +953,15 @@ func worktreeForBranch(ctx context.Context, env Env, repoDir, branch string) (st
 		}
 	}
 	return "", nil
+}
+
+func firstNonEmpty(a ...string) string {
+	for _, s := range a {
+		if s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 func (r *Removed) addNote(s string) {

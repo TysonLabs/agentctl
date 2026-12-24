@@ -71,6 +71,44 @@ func TestReviewedHeadClean(t *testing.T) {
 	}
 }
 
+// Every string GraphQL variable goes with -f (raw), so a numeric-looking
+// owner/name stays a string; -F only for the Int! PR number. Same contract
+// as TestMergeGraphQLStringVariablesAreRawFields (#29).
+func TestWaitGraphQLStringVariablesAreRawFields(t *testing.T) {
+	f := &fake{summary: covered(head)}
+	var graphql []string
+	gh := func(ctx context.Context, args ...string) ([]byte, error) {
+		if len(args) > 1 && args[0] == "api" && args[1] == "graphql" {
+			graphql = append([]string(nil), args...)
+		}
+		return f.gh(ctx, args...)
+	}
+	r := Wait(context.Background(), Options{Repo: "true/null", PR: 7, Once: true, GH: gh})
+	if r.Status != StatusClean {
+		t.Fatalf("got %+v", r)
+	}
+	if len(graphql) == 0 {
+		t.Fatal("no GraphQL call")
+	}
+	got := strings.Join(graphql, " ")
+	if !strings.Contains(got, "-f o=true -f n=null -F p=7") {
+		t.Fatalf("GraphQL args use typed fields for string variables: %s", got)
+	}
+	for i, a := range graphql {
+		if a != "-F" && a != "-f" {
+			continue
+		}
+		if i+1 >= len(graphql) {
+			t.Fatalf("dangling %s in %s", a, got)
+		}
+		v := graphql[i+1]
+		wantF := strings.HasPrefix(v, "p=")
+		if wantF != (a == "-F") {
+			t.Errorf("%s %s: want -f for strings, -F only for p", a, v)
+		}
+	}
+}
+
 const threeThreads = `{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[
  {"id":"PRRT_open","isResolved":false,"comments":{"nodes":[{"author":{"login":"coderabbitai"},"path":"a.go","line":12,"originalLine":10,"url":"https://x/1","body":"_⚠️ Potential issue_ | _🟠 Major_\n\n<details>\n**Nil map write in Save.**\nmore"}]}},
  {"id":"PRRT_outdated","isResolved":false,"comments":{"nodes":[{"author":{"login":"coderabbitai"},"path":"b.go","line":null,"originalLine":40,"url":"https://x/2","body":"Old point"}]}},
@@ -308,5 +346,110 @@ func TestMissingGraphQLThreadDataIsAnError(t *testing.T) {
 		if r.Status != StatusGHError || !strings.Contains(r.Error, "reviewThreads") {
 			t.Errorf("response %s: got %+v", response, r)
 		}
+	}
+}
+
+// commandReply is CodeRabbit's reply to `@coderabbitai review` (seen on
+// vector-ventures/agentassist-callcenter#510, 2026-11-01): "Review triggered."
+// while the review runs, edited to "Review finished." when it ends.
+func commandReply(state string) string {
+	return "<!-- coderabbit-ai-generated:v1 -->\n\n<!-- This is an auto-generated reply by CodeRabbit -->\n" +
+		"<!-- CodeRabbit review command invocation: v2:802df4f3 -->\n<details>\n<summary>Action performed</summary>\n<dl>\n<dd>\n\n" +
+		state + "\n\n> Note: CodeRabbit is an incremental review system and does not re-review already reviewed commits.\n\n</dd>\n</dl>\n</details>\n"
+}
+
+const skippedBanner = "> [!IMPORTANT]\n> ## Review skipped\n>\n> Auto reviews are disabled on base/target branches other than the default branch.\n" +
+	"<!-- This is an auto-generated comment: skip review by coderabbit.ai -->"
+
+func human(body string) map[string]any {
+	return map[string]any{"user": map[string]any{"login": "tgeorge06"}, "body": body}
+}
+
+func TestTriggeredReviewOverridesSkipBanner(t *testing.T) {
+	cases := []struct {
+		name string
+		f    *fake
+		want Status
+	}{
+		// pr open's trigger lands BEFORE the skip banner; the reply comes after.
+		{"triggered after skip", &fake{pages: [][]map[string]any{{human("@coderabbitai review"), bot(skippedBanner), bot(commandReply("Review triggered."))}}}, StatusWaiting},
+		{"finished, head not covered", &fake{pages: [][]map[string]any{{bot(skippedBanner), bot(commandReply("Review finished."))}}}, StatusSkipped},
+		{"latest reply wins", &fake{pages: [][]map[string]any{{bot(skippedBanner), bot(commandReply("Review triggered.")), bot(commandReply("Review finished."))}}}, StatusSkipped},
+		{"newer trigger after a finished one", &fake{pages: [][]map[string]any{{bot(skippedBanner), bot(commandReply("Review finished.")), bot(commandReply("Review triggered."))}}}, StatusWaiting},
+		{"forged reply from a user", &fake{pages: [][]map[string]any{{bot(skippedBanner), human(commandReply("Review triggered."))}}}, StatusSkipped},
+		{"draft with a running review", &fake{draft: true, pages: [][]map[string]any{{bot(commandReply("Review triggered."))}}}, StatusWaiting},
+		{"head covered beats a running reply", &fake{pages: [][]map[string]any{{bot(covered(head)), bot(commandReply("Review triggered."))}}}, StatusClean},
+		{"reply is never the summary", &fake{pages: [][]map[string]any{{bot(covered(older)), bot(commandReply("Review finished."))}}}, StatusWaiting},
+	}
+	for _, c := range cases {
+		if r := run(c.f, true); r.Status != c.want {
+			t.Errorf("%s: got %s (%+v), want %s", c.name, r.Status, r, c.want)
+		}
+	}
+}
+
+// Without --once, a triggered review is waited out to its result.
+func TestTriggeredReviewWaitsUntilReviewed(t *testing.T) {
+	running := &fake{pages: [][]map[string]any{{bot(skippedBanner), bot(commandReply("Review triggered."))}}}
+	done := &fake{pages: [][]map[string]any{{bot(covered(head)), bot(commandReply("Review finished."))}}}
+	var reads atomic.Int32
+	gh := func(ctx context.Context, args ...string) ([]byte, error) {
+		if args[0] == "pr" {
+			reads.Add(1)
+		}
+		if reads.Load() >= 3 {
+			return done.gh(ctx, args...)
+		}
+		return running.gh(ctx, args...)
+	}
+	r := Wait(context.Background(), Options{Repo: "o/r", PR: 7, Timeout: 2 * time.Second, Interval: 5 * time.Millisecond, GH: gh})
+	if r.Status != StatusClean || r.Attempts < 3 {
+		t.Fatalf("got %+v", r)
+	}
+}
+
+// The summary names the head before the round's threads are posted (#56):
+// neither clean nor a partial thread list may be returned until it settles.
+func TestFreshSummaryWaitsForLateThreads(t *testing.T) {
+	const settle = 300 * time.Millisecond
+	updated := time.Now()
+	summary := bot(covered(head))
+	summary["updated_at"] = updated.Format(time.RFC3339Nano)
+	f := &fake{pages: [][]map[string]any{{summary}}}
+	late := &fake{threads: threeThreads}
+	gh := func(ctx context.Context, args ...string) ([]byte, error) {
+		if args[0] == "api" && args[1] == "graphql" && time.Since(updated) > settle/3 {
+			return late.gh(ctx, args...)
+		}
+		return f.gh(ctx, args...)
+	}
+	r := Wait(context.Background(), Options{Repo: "o/r", PR: 7, Timeout: 5 * time.Second, Interval: 5 * time.Millisecond, Settle: settle, GH: gh})
+	if r.Status != StatusOpenThreads || len(r.OpenThreads) == 0 || time.Since(updated) < settle {
+		t.Fatalf("got %+v after %s", r, time.Since(updated))
+	}
+}
+
+func TestSettleWithOnce(t *testing.T) {
+	for _, tc := range []struct {
+		age  time.Duration
+		want Status
+	}{{time.Second, StatusWaiting}, {2 * time.Minute, StatusClean}} {
+		summary := bot(covered(head))
+		summary["updated_at"] = time.Now().Add(-tc.age).UTC().Format(time.RFC3339)
+		f := &fake{pages: [][]map[string]any{{summary}}}
+		r := Wait(context.Background(), Options{Repo: "o/r", PR: 7, Once: true, Settle: time.Minute, GH: f.gh})
+		if r.Status != tc.want {
+			t.Errorf("summary age %s: got %+v, want %s", tc.age, r, tc.want)
+		}
+	}
+}
+
+func TestZeroSettleDisablesDelayDespiteClockSkew(t *testing.T) {
+	summary := bot(covered(head))
+	summary["updated_at"] = time.Now().Add(time.Minute).UTC().Format(time.RFC3339)
+	f := &fake{pages: [][]map[string]any{{summary}}}
+	r := Wait(context.Background(), Options{Repo: "o/r", PR: 7, Once: true, Settle: 0, GH: f.gh})
+	if r.Status != StatusClean {
+		t.Fatalf("got %+v, want clean", r)
 	}
 }
