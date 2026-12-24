@@ -28,7 +28,7 @@ var private = []struct {
 	{"an access token", regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_\w{20,}|\bxox[a-z]-[\w-]{10,}|\bsk-[\w-]{20,}|\bAIza[\w-]{30,}`)},
 	{"a JSON web token", regexp.MustCompile(`\beyJ[\w-]{8,}\.eyJ[\w-]{8,}`)},
 	{"a Slack webhook", regexp.MustCompile(`hooks\.slack\.com/(?:services|workflows)/\w`)},
-	{"a password in a URL", regexp.MustCompile(`\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@<>${}*]{3,}@`)},
+	{"a password in a URL", regexp.MustCompile(`\b[a-z][a-z0-9+.-]*://[^\s/:@\[]+:[^\s/@<>${}*]{3,}@`)},
 	{"a social security number", regexp.MustCompile(`\b\d{3}-\d{2}-\d{4}\b`)},
 }
 

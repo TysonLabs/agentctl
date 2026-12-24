@@ -9,6 +9,7 @@ import (
 	"errors"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -25,6 +26,9 @@ const wrongLimit = 2
 
 // maxTerms bounds the search: more words add noise, not precision.
 const maxTerms = 40
+
+// camel matches a name such as parseRetryAfter.
+var camel = regexp.MustCompile(`\b[A-Za-z]+[a-z0-9][A-Z][A-Za-z0-9]*\b`)
 
 // RecallRequest describes the work at hand.
 type RecallRequest struct {
@@ -130,6 +134,16 @@ func match(ctx context.Context, tx *sql.Tx, r RecallRequest) (map[int64]float64,
 		}
 	}
 	scores, count := map[int64]float64{}, map[int64]int{}
+	// The index holds a camelCase name as one word. A name in common is no
+	// coincidence, so it counts as two.
+	weight := map[string]int{}
+	for _, name := range camel.FindAllString(r.Task, maxTerms) {
+		name = strings.ToLower(name)
+		if weight[name] == 0 {
+			weight[name] = 2
+			terms = append(terms, name)
+		}
+	}
 	for _, t := range terms {
 		err := each(ctx, tx, "SELECT rowid, bm25(entries_fts, 3.0, 1.0, 1.5, 2.0) FROM entries_fts WHERE entries_fts MATCH ?", []any{`"` + t + `"`}, func(rows *sql.Rows) error {
 			var id int64
@@ -138,7 +152,7 @@ func match(ctx context.Context, tx *sql.Tx, r RecallRequest) (map[int64]float64,
 				return err
 			}
 			scores[id] -= rank // bm25 is negative; lower is better
-			count[id]++
+			count[id] += max(1, weight[t])
 			return nil
 		})
 		if err != nil {

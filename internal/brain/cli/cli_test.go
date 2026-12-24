@@ -270,7 +270,7 @@ func TestLearnNeedsProofAndRefusesPrivateText(t *testing.T) {
 		}
 	}
 	for i, ok := range []string{
-		"The token: header is required; password=$DB_PASSWORD; git@github.com:a/b; user@example.com",
+		"The token: header is required; password=$DB_PASSWORD; git@github.com:a/b; user@example.com; http://[::1]@host",
 		"Order 1234567890123 and sha 0123456789abcdef0123456789abcdef01234567",
 	} {
 		e.run(0, "learn", "--new", "--dir", a, "--kind", "fact", "--title", fmt.Sprintf("Harmless %d", i), "--body", ok, "--evidence", "command:make x", "--note", "ran make y first")
@@ -516,6 +516,28 @@ func TestTheSameLessonInASecondRepoIsFoundAndConfirmed(t *testing.T) {
 	fact := []string{"--kind", "fact", "--title", "The deploy script needs a clean tree", "--body", "x", "--evidence", "pr:3"}
 	e.run(0, append([]string{"learn", "--dir", a}, fact...)...)
 	e.run(0, append([]string{"learn", "--dir", b}, fact...)...)
+}
+
+func TestRecallFindsCodeNames(t *testing.T) {
+	e := newEnv(t)
+	a, _ := e.repo("alpha")
+	id := e.lesson(a, "parseRetryAfter returns zero for a date")
+	if r := e.run(0, "recall", "--dir", a, "--task", "call parseRetryAfter"); r.ids() != fmt.Sprint(id) {
+		t.Errorf("recall = %+v", r)
+	}
+	if r := e.run(0, "recall", "--dir", a, "--task", "rename parseHeader"); len(r.Entries) != 0 {
+		t.Errorf("another name matched: %+v", r)
+	}
+}
+
+func TestShowPrintsTheCorrection(t *testing.T) {
+	e := newEnv(t)
+	a, _ := e.repo("alpha")
+	e.run(0, "learn", "--dir", a, "--kind", "fact", "--title", "Releases need a tag", "--body", "x",
+		"--evidence", "correction", "--note", "the person said to tag first")
+	if _, out, _ := e.raw("show", "1", "--format", "text"); !strings.Contains(out, "alpha correction the person said to tag first") {
+		t.Errorf("show = %s", out)
+	}
 }
 
 func TestFactConfirmationDoesNotExtendScope(t *testing.T) {

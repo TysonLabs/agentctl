@@ -423,7 +423,11 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(err)
 	}
-	return emit(e, entryText(brain.Hit{Entry: *e}))
+	text := entryText(brain.Hit{Entry: *e})
+	for _, ev := range e.Evidence {
+		text += "  Evidence: " + render.Line(strings.Join(strings.Fields(strings.Join([]string{ev.Date, ev.Repo, ev.Type, ev.Ref, ev.Note}, " ")), " ")) + "\n"
+	}
+	return emit(e, text)
 }
 
 type recallResult struct {
