@@ -1277,8 +1277,9 @@ It holds two kinds of entry: a **lesson** (a mistake, and the check that avoids 
 - **Few and relevant.** `recall` prints at most 5 entries (`--limit`). An entry needs two words in
   common with the task or the paths, or one of the files in hand. Rare words weigh more. No model
   and no network are involved.
-- **Reach is earned.** A lesson stays in its repository until a second one confirms it. A fact is
-  shown only in the repositories it names.
+- **Reach is earned.** A lesson stays in its repository until a second one confirms it: `learn` there
+  finds the similar lesson and asks for a `confirm`. A fact is shown only in the repositories named
+  when it was learned (`--also-repo` adds one).
 - **It forgets.** `feedback` says which entries helped. After 10 "irrelevant" verdicts in a row, or 2
   "wrong" ones, an entry is archived. `confirm` brings it back.
 - **It notices change.** When a file that an entry depends on has changed, `recall` lists it under
@@ -1291,6 +1292,7 @@ The database is one SQLite file, `~/.local/state/agentbrain/brain.db` (`$AGENTBR
 `--db` changes it). Do not put it in a synced folder: syncing a live database can corrupt it. Back
 it up with `agentbrain export --out FILE`, which is safe to sync, and load that into an empty
 database with `agentbrain restore FILE`. `agentbrain stats` shows whether the entries help.
+Restore rolls back all rows if a backup is incomplete.
 
 `agentbrain import-lessons --dir DIR` copies the active lessons of an
 [`agentflow lessons`](#agentflow-lessons-feed-past-review-findings-back-into-the-next-review) folder once, with their counts. It does not

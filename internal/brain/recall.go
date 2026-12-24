@@ -6,11 +6,15 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"path"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
+
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // fadeAfter is how many "not relevant" verdicts in a row archive an entry.
@@ -43,12 +47,15 @@ type Hit struct {
 // Recall returns the entries that fit best, and the id under which they were
 // recorded as shown. The id is empty when nothing was recorded.
 func (s *Store) Recall(ctx context.Context, r RecallRequest) (string, []Hit, error) {
+	if err := checkRepo(r.Repo); err != nil {
+		return "", nil, err
+	}
 	if r.Limit <= 0 {
 		r.Limit = 5
 	}
 	var id string
 	var hits []Hit
-	err := s.tx(ctx, func(tx *sql.Tx) error {
+	err := s.transaction(ctx, r.Peek, func(tx *sql.Tx) error {
 		scores, err := match(ctx, tx, r)
 		if err != nil {
 			return err
@@ -59,7 +66,7 @@ func (s *Store) Recall(ctx context.Context, r RecallRequest) (string, []Hit, err
 				return err
 			}
 			home := e.repos()[r.Repo]
-			if e.Archived != "" || !e.Everywhere && !home {
+			if e.Archived != "" || !home && !(e.Kind == "lesson" && e.Everywhere) {
 				continue
 			}
 			if home {
@@ -93,6 +100,16 @@ func (s *Store) Recall(ctx context.Context, r RecallRequest) (string, []Hit, err
 		}
 		return nil
 	})
+	var sqliteErr *sqlite.Error
+	if !r.Peek && !s.ReadOnly && errors.As(err, &sqliteErr) && sqliteErr.Code()&0xff == sqlite3.SQLITE_READONLY {
+		// The database file may be writable while its rollback journal is not.
+		readOnly, err := OpenReadOnly(ctx, s.path)
+		if err != nil {
+			return "", nil, err
+		}
+		defer readOnly.Close()
+		return readOnly.Recall(ctx, r)
+	}
 	if err != nil {
 		return "", nil, err
 	}
@@ -163,7 +180,7 @@ func (s *Store) Feedback(ctx context.Context, recallID string, verdicts map[int6
 			var old string
 			err := tx.QueryRowContext(ctx, "SELECT verdict FROM shown WHERE recall_id = ? AND entry_id = ?", recallID, id).Scan(&old)
 			if err == sql.ErrNoRows {
-				return refuse("recall %s did not show entry %d", recallID, id)
+				return refuse("the recall did not show entry %d", id)
 			}
 			if err != nil {
 				return err
@@ -183,7 +200,7 @@ func (s *Store) Feedback(ctx context.Context, recallID string, verdicts map[int6
 				_, err = tx.ExecContext(ctx, "UPDATE entries SET used = used + 1, misses = 0 WHERE id = ?", id)
 			case Wrong:
 				var n int
-				err = tx.QueryRowContext(ctx, "UPDATE entries SET wrong = wrong + 1 WHERE id = ? RETURNING wrong", id).Scan(&n)
+				err = tx.QueryRowContext(ctx, "UPDATE entries SET wrong = wrong + 1, misses = 0 WHERE id = ? RETURNING wrong", id).Scan(&n)
 				if n >= wrongLimit {
 					reason = "marked wrong"
 				}
@@ -200,10 +217,15 @@ func (s *Store) Feedback(ctx context.Context, recallID string, verdicts map[int6
 				return err
 			}
 			if reason != "" {
-				if _, err := tx.ExecContext(ctx, "UPDATE entries SET archived = ? WHERE id = ? AND archived = ''", s.today()+": "+reason, id); err != nil {
+				var changed int64
+				err := tx.QueryRowContext(ctx, "UPDATE entries SET archived = ? WHERE id = ? AND archived = '' RETURNING id", s.today()+": "+reason, id).Scan(&changed)
+				if err == sql.ErrNoRows {
+					continue
+				}
+				if err != nil {
 					return err
 				}
-				archived = append(archived, id)
+				archived = append(archived, changed)
 			}
 		}
 		slices.Sort(archived)

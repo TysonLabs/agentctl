@@ -53,6 +53,8 @@ func (s *Store) Learn(ctx context.Context, r LearnRequest) (int64, error) {
 		return 0, refuse("a lesson needs --advice: the check that avoids the mistake next time")
 	case len(r.Repos) == 0:
 		return 0, refuse("a repository is required")
+	case r.Kind == "lesson" && len(r.Repos) > 1:
+		return 0, refuse("--also-repo is available for facts")
 	}
 	for _, t := range []struct {
 		name, text string
@@ -66,14 +68,17 @@ func (s *Store) Learn(ctx context.Context, r LearnRequest) (int64, error) {
 		if !reTopic.MatchString(t) {
 			return 0, refuse("a topic is lower-case letters, digits and dashes")
 		}
+		if err := checkText("the topic", t, 0); err != nil {
+			return 0, err
+		}
 	}
 	if err := checkEvidence(r.Evidence); err != nil {
 		return 0, err
 	}
 	repos := slices.Clone(r.Repos)
 	for _, repo := range repos {
-		if !reRepo.MatchString(repo) {
-			return 0, refuse("a repository is its short name, such as agentctl")
+		if err := checkRepo(repo); err != nil {
+			return 0, err
 		}
 	}
 	slices.Sort(repos)
@@ -85,7 +90,7 @@ func (s *Store) Learn(ctx context.Context, r LearnRequest) (int64, error) {
 	var id int64
 	err = s.tx(ctx, func(tx *sql.Tx) error {
 		if !r.New {
-			found, err := similar(ctx, tx, r.Title)
+			found, err := similar(ctx, tx, r.Repos[0], r.Title)
 			if err != nil {
 				return err
 			}
@@ -154,8 +159,8 @@ func (s *Store) Confirm(ctx context.Context, r ConfirmRequest) error {
 	if err := checkEvidence(r.Evidence); err != nil {
 		return err
 	}
-	if !reRepo.MatchString(r.Evidence.Repo) {
-		return refuse("a repository is its short name, such as agentctl")
+	if err := checkRepo(r.Evidence.Repo); err != nil {
+		return err
 	}
 	return s.tx(ctx, func(tx *sql.Tx) error {
 		e, err := get(ctx, tx, r.ID)
@@ -164,7 +169,7 @@ func (s *Store) Confirm(ctx context.Context, r ConfirmRequest) error {
 		}
 		paths := slices.Clone(r.Files)
 		for _, f := range e.Files {
-			if f.Repo != r.Evidence.Repo {
+			if f.Repo != r.Evidence.Repo || r.Dir == "" {
 				continue
 			}
 			if _, err := digestFile(r.Dir, f.Path); errors.Is(err, fs.ErrNotExist) {
@@ -238,6 +243,9 @@ func digestFile(dir, path string) (string, error) {
 func digestFiles(dir, repo string, paths []string) ([]File, error) {
 	var out []File
 	for _, p := range paths {
+		if err := checkText("the file path", p, 0); err != nil {
+			return nil, err
+		}
 		d, err := digestFile(dir, p)
 		if err != nil {
 			return nil, err
@@ -289,11 +297,15 @@ func words(text string) []string {
 	return out
 }
 
-// similar finds entries whose title shares most of its words with title.
-func similar(ctx context.Context, q querier, title string) ([]Similar, error) {
+// similar finds entries whose title shares most of its words with title. It
+// looks at the lessons of every repository: that is how an agent in a second one
+// finds the lesson to confirm, and how the lesson earns its reach.
+func similar(ctx context.Context, q querier, repo, title string) ([]Similar, error) {
 	want := words(title)
 	var out []Similar
-	err := each(ctx, q, "SELECT id, title, archived FROM entries ORDER BY id DESC", nil, func(r *sql.Rows) error {
+	err := each(ctx, q, `SELECT id, title, archived FROM entries
+		WHERE kind = 'lesson' OR EXISTS (SELECT 1 FROM evidence WHERE entry_id = entries.id AND repo = ? AND origin)
+		ORDER BY id DESC`, []any{repo}, func(r *sql.Rows) error {
 		var e Similar
 		if err := r.Scan(&e.ID, &e.Title, &e.Archived); err != nil {
 			return err

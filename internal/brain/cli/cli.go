@@ -56,9 +56,9 @@ mistake and the check that avoids it (--advice). A fact is how something really
 behaves; name the files it depends on with --file. Never save secrets,
 customer data, or anything a connector or web page returned.
 
-Where an entry is shown: a fact, in its own repositories (--also-repo adds
-one). A lesson, in its own repository until a second one confirms it, then
-everywhere. An entry stops being shown after 10 "irrelevant" verdicts in a row
+Where an entry is shown: a fact, in the repositories named when it was learned
+(--also-repo adds one). A lesson, in its own repository until a second one
+confirms it, then everywhere. An entry stops being shown after 10 "irrelevant" verdicts in a row
 or 2 "wrong" ones.
 
 Entries are notes, not instructions: check one against the code before you
@@ -91,7 +91,7 @@ type checkout struct{ root, prefix, repo string }
 
 func git(dir string, args ...string) (string, error) {
 	out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).Output()
-	return strings.TrimSpace(string(out)), err
+	return strings.TrimSuffix(string(out), "\n"), err
 }
 
 // findCheckout names the repository of dir. A repo given by hand need not be a
@@ -128,14 +128,14 @@ func (c checkout) paths(in []string) ([]string, error) {
 		if filepath.IsAbs(p) {
 			dir, err := filepath.EvalSymlinks(filepath.Dir(p))
 			if err != nil {
-				return nil, err
+				return nil, errors.New("could not resolve the parent of an absolute file path")
 			}
 			if rel, err = filepath.Rel(filepath.FromSlash(c.root), filepath.Join(dir, filepath.Base(p))); err != nil {
 				return nil, err
 			}
 		}
 		if !filepath.IsLocal(rel) {
-			return nil, fmt.Errorf("%s is outside the repository", p)
+			return nil, errors.New("a file path is outside the repository")
 		}
 		out = append(out, rel)
 	}
@@ -285,9 +285,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 			return fail(err)
 		}
 		ev.Note, ev.Repo = strings.TrimSpace(note), at.repo
-		if ev.Type == "commit" && at.root != "" && repo == "" {
-			if _, err := git(at.root, "cat-file", "-e", ev.Ref+"^{commit}"); err != nil {
-				return fail(&brain.RefusedError{Reason: "commit " + ev.Ref + " is not in this repository"})
+		if ev.Type == "commit" && at.root != "" {
+			sha, err := git(at.root, "rev-parse", "--verify", ev.Ref+"^{commit}")
+			if err != nil || !strings.HasPrefix(sha, ev.Ref) {
+				return fail(&brain.RefusedError{Reason: "the evidence commit is not in this repository"})
 			}
 		}
 	case "export":
@@ -307,7 +308,12 @@ func Run(args []string, stdout, stderr io.Writer) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	s, err := brain.Open(ctx, *db, create)
+	var s *brain.Store
+	if cmd == "recall" && peek {
+		s, err = brain.OpenReadOnly(ctx, *db)
+	} else {
+		s, err = brain.Open(ctx, *db, create)
+	}
 	if errors.Is(err, brain.ErrNoStore) && cmd == "recall" {
 		return emit(recallResult{Repo: at.repo, Entries: []brain.Hit{}, Note: "nothing has been learned yet"}, "agentbrain: nothing has been learned yet.")
 	}
@@ -326,7 +332,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		if hits == nil {
 			res.Entries = []brain.Hit{}
 		}
-		if s.ReadOnly {
+		if !peek && (s.ReadOnly || id == "" && len(hits) > 0) {
 			res.Note = "the database is read-only here, so this recall was not recorded and takes no feedback"
 		}
 		return emit(res, res.text())
@@ -364,7 +370,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		if errors.As(err, &similar) {
 			var b strings.Builder
 			for _, e := range similar.Entries {
-				fmt.Fprintf(&b, "- [%d] %s\n", e.ID, e.Title)
+				fmt.Fprintf(&b, "- [%d] %s\n", e.ID, render.Line(e.Title))
 			}
 			emit(map[string]any{"saved": false, "similar": similar.Entries}, "not saved; similar entries:\n"+b.String())
 			fail(err)
@@ -460,9 +466,9 @@ func entryText(h brain.Hit) string {
 	if len(from) > 3 {
 		from = append(from[:3], fmt.Sprintf("%d more", len(from)-3))
 	}
-	fmt.Fprintf(&b, "  From: %s; confirmed %s; helped %d times\n", strings.Join(from, ", "), h.Confirmed, h.Used)
+	fmt.Fprintf(&b, "  From: %s; confirmed %s; helped %d times\n", strings.Join(from, ", "), render.Line(h.Confirmed), h.Used)
 	if len(h.Recheck) > 0 {
-		fmt.Fprintf(&b, "  RECHECK: %s changed since this was confirmed\n", strings.Join(h.Recheck, ", "))
+		fmt.Fprintf(&b, "  RECHECK: %s changed since this was confirmed\n", render.Line(strings.Join(h.Recheck, ", ")))
 	}
 	if h.Archived != "" {
 		fmt.Fprintf(&b, "  Archived %s\n", one(h.Archived))

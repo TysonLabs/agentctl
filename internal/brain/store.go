@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	_ "modernc.org/sqlite" // the pure-Go driver: no C compiler, one static binary
@@ -78,7 +79,8 @@ var tables = []string{"entries", "evidence", "files", "shown"}
 
 // Store is an open database.
 type Store struct {
-	db *sql.DB
+	db   *sql.DB
+	path string
 	// ReadOnly is set when the file cannot be written, for example in a
 	// coding agent's sandbox. Recall still works, but it is not recorded.
 	ReadOnly bool
@@ -102,6 +104,15 @@ var ErrNoStore = errors.New("no database yet: it is created by the first learn, 
 
 // Open opens the database. Only create makes a new one.
 func Open(ctx context.Context, path string, create bool) (*Store, error) {
+	return open(ctx, path, create, false)
+}
+
+// OpenReadOnly opens an existing database without requesting write access.
+func OpenReadOnly(ctx context.Context, path string) (*Store, error) {
+	return open(ctx, path, false, true)
+}
+
+func open(ctx context.Context, path string, create, readOnly bool) (*Store, error) {
 	path, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err
@@ -116,21 +127,23 @@ func Open(ctx context.Context, path string, create bool) (*Store, error) {
 	} else if err != nil {
 		return nil, err
 	}
-	s := &Store{now: time.Now}
-	flags := os.O_RDWR
-	if create {
-		flags |= os.O_CREATE
+	s := &Store{now: time.Now, path: path, ReadOnly: readOnly}
+	if !readOnly {
+		flags := os.O_RDWR
+		if create {
+			flags |= os.O_CREATE
+		}
+		f, err := os.OpenFile(path, flags, 0o600)
+		switch {
+		case err == nil:
+			f.Close()
+		case !create && (errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS)):
+			s.ReadOnly = true
+		default:
+			return nil, err
+		}
 	}
-	f, err := os.OpenFile(path, flags, 0o600)
-	switch {
-	case err == nil:
-		f.Close()
-	case errors.Is(err, os.ErrPermission) && !create:
-		s.ReadOnly = true
-	default:
-		return nil, err
-	}
-	q := url.Values{"_pragma": {"busy_timeout(10000)", "foreign_keys(1)"}, "_txlock": {"immediate"}}
+	q := url.Values{"mode": {"rw"}, "_pragma": {"busy_timeout(10000)", "foreign_keys(1)"}, "_txlock": {"immediate"}}
 	if s.ReadOnly {
 		q.Set("mode", "ro")
 		q.Set("_txlock", "deferred")
@@ -140,30 +153,36 @@ func Open(ctx context.Context, path string, create bool) (*Store, error) {
 		return nil, err
 	}
 	s.db.SetMaxOpenConns(1)
-	if err := s.migrate(ctx); err != nil {
+	if create {
+		err = s.tx(ctx, func(tx *sql.Tx) error {
+			if err := checkVersion(ctx, tx); !errors.Is(err, ErrNoStore) {
+				return err
+			}
+			_, err := tx.ExecContext(ctx, schema+fmt.Sprintf("PRAGMA user_version = %d;", schemaVersion))
+			return err
+		})
+	} else {
+		err = checkVersion(ctx, s.db)
+	}
+	if err != nil {
 		s.db.Close()
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return s, nil
 }
 
-func (s *Store) migrate(ctx context.Context) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
-		var v int
-		if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&v); err != nil {
-			return err
-		}
-		switch {
-		case v == schemaVersion:
-			return nil
-		case v != 0:
-			return fmt.Errorf("schema version %d, but this agentbrain knows %d: install the matching version", v, schemaVersion)
-		case s.ReadOnly:
-			return ErrNoStore
-		}
-		_, err := tx.ExecContext(ctx, schema+fmt.Sprintf("PRAGMA user_version = %d;", schemaVersion))
+func checkVersion(ctx context.Context, q querier) error {
+	var v int
+	if err := q.QueryRowContext(ctx, "PRAGMA user_version").Scan(&v); err != nil {
 		return err
-	})
+	}
+	switch {
+	case v == schemaVersion:
+		return nil
+	case v != 0:
+		return fmt.Errorf("schema version %d, but this agentbrain knows %d: install the matching version", v, schemaVersion)
+	}
+	return ErrNoStore
 }
 
 // Close closes the database.
@@ -172,7 +191,11 @@ func (s *Store) Close() error { return s.db.Close() }
 func (s *Store) today() string { return s.now().Format("2006-01-02") }
 
 func (s *Store) tx(ctx context.Context, fn func(*sql.Tx) error) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	return s.transaction(ctx, false, fn)
+}
+
+func (s *Store) transaction(ctx context.Context, readOnly bool, fn func(*sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: readOnly})
 	if err != nil {
 		return err
 	}
@@ -278,7 +301,9 @@ func each(ctx context.Context, q querier, query string, args []any, fn func(*sql
 func (e *Entry) repos() map[string]bool {
 	out := map[string]bool{}
 	for _, ev := range e.Evidence {
-		out[ev.Repo] = true
+		if e.Kind == "lesson" || ev.Origin {
+			out[ev.Repo] = true
+		}
 	}
 	return out
 }

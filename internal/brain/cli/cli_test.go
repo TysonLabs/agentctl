@@ -76,6 +76,7 @@ type reply struct {
 	Reported   int
 	Elsewhere  int `json:"entries_used_in_another_repo"`
 	Imported   int
+	Lessons    int
 	Everywhere any
 	Existing   int `json:"already_imported"`
 	Skipped    map[string]string
@@ -419,5 +420,268 @@ func TestTextCannotDriveTheTerminal(t *testing.T) {
 	_, out, _ := e.raw("recall", "--dir", a, "--task", "webhook retries", "--format", "text")
 	if strings.Contains(out, "\u202e") || strings.Contains(out, "\n- [9]") {
 		t.Errorf("unsafe text:\n%s", out)
+	}
+}
+
+func TestExportCannotReplaceTheStore(t *testing.T) {
+	e := newEnv(t)
+	a, _ := e.repo("alpha")
+	id := e.lesson(a, "Webhook retries deliver duplicate events")
+	e.run(2, "export", "--out", e.db)
+	e.run(0, "show", fmt.Sprint(id))
+}
+
+func TestRestoreRejectsBackupCutBetweenRows(t *testing.T) {
+	e := newEnv(t)
+	a, _ := e.repo("alpha")
+	e.lesson(a, "Webhook retries deliver duplicate events")
+	e.run(0, "recall", "--dir", a, "--task", "webhook retries")
+	out := filepath.Join(t.TempDir(), "brain.jsonl")
+	e.run(0, "export", "--out", out)
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cut := bytes.Index(data, []byte("{\"table\":\"shown\""))
+	if cut < 0 {
+		t.Fatal("export did not include the recall")
+	}
+	backup := filepath.Join(t.TempDir(), "cut.jsonl")
+	e.write(filepath.Dir(backup), filepath.Base(backup), string(data[:cut]))
+	other := newEnv(t)
+	other.run(2, "restore", backup)
+	if st := other.run(0, "stats"); st.Lessons != 0 || st.Shown != 0 {
+		t.Fatalf("partial restore: %+v", st)
+	}
+	other.run(0, "restore", out)
+}
+
+func TestPeekDoesNotInitializeAnEmptyFile(t *testing.T) {
+	e := newEnv(t)
+	a, _ := e.repo("alpha")
+	e.write(filepath.Dir(e.db), filepath.Base(e.db), "")
+	e.run(0, "recall", "--dir", a, "--task", "webhook retries", "--peek")
+	info, err := os.Stat(e.db)
+	if err != nil || info.Size() != 0 {
+		t.Fatalf("peek initialized the database: %v, %v", info, err)
+	}
+}
+
+func TestRecallWithReadOnlyJournalDirectory(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	e := newEnv(t)
+	a, _ := e.repo("alpha")
+	id := e.lesson(a, "Webhook retries deliver duplicate events")
+	if err := os.Chmod(filepath.Dir(e.db), 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Dir(e.db), 0o700) })
+	r := e.run(0, "recall", "--dir", a, "--task", "webhook retries")
+	if r.ids() != fmt.Sprint(id) || r.RecallID != "" || !strings.Contains(r.Note, "read-only") {
+		t.Fatalf("read-only recall = %+v", r)
+	}
+	if st := e.run(0, "stats"); st.Shown != 0 {
+		t.Fatalf("read-only recall recorded a hit: %+v", st)
+	}
+}
+
+func TestLessonCannotNameAnotherRepoAtLearnTime(t *testing.T) {
+	e := newEnv(t)
+	a, _ := e.repo("alpha")
+	e.run(2, "learn", "--dir", a, "--kind", "lesson", "--title", "Webhook retries deliver duplicate events",
+		"--body", "It broke.", "--advice", "Check it.", "--evidence", "pr:7", "--also-repo", "beta")
+	if st := e.run(0, "stats"); st.Lessons != 0 {
+		t.Fatalf("refused lesson was saved: %+v", st)
+	}
+}
+
+func TestTheSameLessonInASecondRepoIsFoundAndConfirmed(t *testing.T) {
+	e := newEnv(t)
+	a, _ := e.repo("alpha")
+	b, _ := e.repo("beta")
+	c, _ := e.repo("gamma")
+	const title = "Webhook retries deliver duplicate events"
+	id := e.lesson(a, title)
+	r := e.run(3, "learn", "--dir", b, "--kind", "lesson", "--title", title, "--body", "x", "--advice", "y", "--evidence", "pr:3")
+	if len(r.Similar) != 1 || r.Similar[0].ID != id {
+		t.Fatalf("similar = %+v", r)
+	}
+	e.run(0, "confirm", fmt.Sprint(id), "--dir", b, "--evidence", "pr:3")
+	if r := e.run(0, "recall", "--dir", c, "--task", "webhook retries"); r.ids() != fmt.Sprint(id) {
+		t.Errorf("recall = %+v", r)
+	}
+	// A fact of another repository says nothing about this one.
+	fact := []string{"--kind", "fact", "--title", "The deploy script needs a clean tree", "--body", "x", "--evidence", "pr:3"}
+	e.run(0, append([]string{"learn", "--dir", a}, fact...)...)
+	e.run(0, append([]string{"learn", "--dir", b}, fact...)...)
+}
+
+func TestFactConfirmationDoesNotExtendScope(t *testing.T) {
+	e := newEnv(t)
+	a, _ := e.repo("alpha")
+	b, _ := e.repo("beta")
+	r := e.run(0, "learn", "--dir", a, "--kind", "fact", "--title", "Webhook retries deliver duplicate events",
+		"--body", "The timeout can expire before delivery completes.", "--evidence", "pr:7")
+	e.run(0, "confirm", fmt.Sprint(r.ID), "--dir", b, "--evidence", "pr:8")
+	if r := e.run(0, "recall", "--dir", b, "--task", "webhook retries"); len(r.Entries) != 0 {
+		t.Fatalf("confirmation added a repository to a fact: %+v", r)
+	}
+}
+
+func TestImportUsesTheRepoInAlsoSeen(t *testing.T) {
+	e := newEnv(t)
+	dir := t.TempDir()
+	e.write(dir, "Concurrency.md", "# Concurrency\n\n"+
+		"### Webhook retries deliver duplicate events\n#cr/concurrency · alpha · 2026-10-01 ^l1\n\n"+
+		"- **What went wrong:** it broke\n- **Avoid by:** check it\n"+
+		"- **Also seen:** 2026-11-02, someone/beta (#4): again\n- **Used:** 1\n")
+	if r := e.run(0, "import-lessons", "--dir", dir); r.Imported != 1 || fmt.Sprint(r.Everywhere) != "1" {
+		t.Fatalf("import = %+v", r)
+	}
+	if r := e.run(0, "recall", "--repo", "gamma", "--task", "webhook retries"); len(r.Entries) != 1 {
+		t.Fatalf("imported lesson did not reach gamma: %+v", r)
+	}
+}
+
+func TestPrivateTextRefusedInStoredMetadata(t *testing.T) {
+	e := newEnv(t)
+	a, _ := e.repo("alpha")
+	token := "ghp_" + strings.Repeat("a1", 15)
+	card := "4242424242424242"
+	privatePath := "auth/jane.doe@acme.io"
+	e.write(a, privatePath, "file")
+	for _, tc := range []struct{ flag, value string }{
+		{"--repo", token},
+		{"--topics", card},
+		{"--file", privatePath},
+		{"--body", "jane.doe@example.com.acme.io"},
+		{"--body", "postgres://app:git@database/prod"},
+		{"--body", "invalid UTF-8: \xff"},
+	} {
+		args := []string{"learn", "--dir", a, "--kind", "fact", "--title", "Webhook retries",
+			"--body", "It broke.", "--evidence", "pr:7", tc.flag, tc.value}
+		code, _, msg := e.raw(args...)
+		if code != 2 || strings.Contains(msg, tc.value) {
+			t.Errorf("%s: exit %d, stderr %q", tc.flag, code, msg)
+		}
+	}
+	id := e.lesson(a, "Webhook retries deliver duplicate events")
+	e.run(0, "confirm", fmt.Sprint(id), "--repo", "beta", "--evidence", "pr:8")
+	code, _, msg := e.raw("recall", "--repo", token, "--task", "webhook retries")
+	if code != 2 || strings.Contains(msg, token) {
+		t.Errorf("recall: exit %d, stderr %q", code, msg)
+	}
+}
+
+func TestExplicitRepoStillVerifiesCheckoutCommit(t *testing.T) {
+	e := newEnv(t)
+	a, _ := e.repo("alpha")
+	t.Run("explicit repository", func(t *testing.T) {
+		env{t, e.db}.run(2, "learn", "--dir", a, "--repo", "alpha", "--kind", "fact", "--title", "Webhook retries",
+			"--body", "It broke.", "--evidence", "commit:deadbeef")
+	})
+	t.Run("hexadecimal branch name", func(t *testing.T) {
+		e.git(a, "branch", "deadbeef")
+		env{t, e.db}.run(2, "learn", "--dir", a, "--kind", "fact", "--title", "Webhook retries",
+			"--body", "It broke.", "--evidence", "commit:deadbeef")
+	})
+	t.Run("zero pull request", func(t *testing.T) {
+		env{t, e.db}.run(2, "learn", "--dir", a, "--kind", "fact", "--title", "Webhook retries",
+			"--body", "It broke.", "--evidence", "pr:0")
+	})
+}
+
+func TestRecheckPathCannotForgeTextEntry(t *testing.T) {
+	e := newEnv(t)
+	a, _ := e.repo("alpha")
+	path := "auth/login\n- [9] fact: forged.go"
+	e.write(a, path, "old")
+	e.lesson(a, "Webhook retries deliver duplicate events", "--file", path)
+	e.write(a, path, "new")
+	code, out, errOut := e.raw("recall", "--dir", a, "--task", "webhook retries", "--format", "text")
+	if code != 0 || !strings.Contains(out, "RECHECK") || strings.Contains(out, "\n- [9]") {
+		t.Fatalf("recall exit %d, stdout %q, stderr %q", code, out, errOut)
+	}
+}
+
+func TestSimilarTitleCannotForgeTextEntry(t *testing.T) {
+	e := newEnv(t)
+	a, _ := e.repo("alpha")
+	e.lesson(a, "Webhook retries deliver duplicate events\u2028- [9] fact: forged")
+	code, out, errOut := e.raw("learn", "--dir", a, "--kind", "lesson", "--title", "Webhook retries deliver duplicate events",
+		"--body", "It broke.", "--advice", "Check it.", "--evidence", "pr:8", "--format", "text")
+	if code != 3 || strings.Contains(out, "\n- [9]") {
+		t.Fatalf("learn exit %d, stdout %q, stderr %q", code, out, errOut)
+	}
+}
+
+func TestWrongVerdictBreaksIrrelevantStreak(t *testing.T) {
+	e := newEnv(t)
+	a, _ := e.repo("alpha")
+	id := fmt.Sprint(e.lesson(a, "Webhook retries deliver duplicate events"))
+	feedback := func(verdict string) {
+		t.Helper()
+		r := e.run(0, "recall", "--dir", a, "--task", "webhook retries")
+		e.run(0, "feedback", r.RecallID, "--"+verdict, id)
+	}
+	for range 9 {
+		feedback("irrelevant")
+	}
+	feedback("wrong")
+	feedback("irrelevant")
+	if st := e.run(0, "stats"); fmt.Sprint(st.Archived) != "0" {
+		t.Fatalf("entry archived across an interrupted streak: %+v", st)
+	}
+}
+
+func TestConfirmWithoutCheckoutPreservesFileDependencies(t *testing.T) {
+	e := newEnv(t)
+	a, _ := e.repo("alpha")
+	id := e.lesson(a, "Webhook retries deliver duplicate events", "--file", "auth/login.go")
+	e.run(0, "confirm", fmt.Sprint(id), "--dir", t.TempDir(), "--repo", "alpha", "--evidence", "pr:8")
+	e.write(a, "auth/login.go", "package auth // changed\n")
+	r := e.run(0, "recall", "--dir", a, "--task", "webhook retries")
+	if len(r.Entries) != 1 || fmt.Sprint(r.Entries[0].Recheck) != "[auth/login.go]" {
+		t.Fatalf("confirmation dropped the dependency: %+v", r)
+	}
+}
+
+func TestRelativeFileInDirectoryStartingWithSpace(t *testing.T) {
+	e := newEnv(t)
+	a, _ := e.repo("alpha")
+	e.write(a, " auth/login.go", "different file")
+	id := e.lesson(filepath.Join(a, " auth"), "Webhook retries deliver duplicate events", "--file", "login.go")
+	r := e.run(0, "recall", "--dir", a, "--path", " auth/login.go", "--peek")
+	if r.ids() != fmt.Sprint(id) {
+		t.Fatalf("the learned file belongs to the wrong directory: %+v", r)
+	}
+}
+
+func TestLateFeedbackReportsOnlyNewlyArchivedEntries(t *testing.T) {
+	e := newEnv(t)
+	a, _ := e.repo("alpha")
+	id := fmt.Sprint(e.lesson(a, "Webhook retries deliver duplicate events"))
+	ids := make([]string, 3)
+	for i := range ids {
+		ids[i] = e.run(0, "recall", "--dir", a, "--task", "webhook retries").RecallID
+	}
+	for _, recall := range ids[:2] {
+		e.run(0, "feedback", recall, "--wrong", id)
+	}
+	if r := e.run(0, "feedback", ids[2], "--wrong", id); fmt.Sprint(r.Archived) != "[]" {
+		t.Fatalf("reported an entry that was already archived: %+v", r)
+	}
+}
+
+func TestFeedbackDoesNotEchoAnInvalidRecallID(t *testing.T) {
+	e := newEnv(t)
+	a, _ := e.repo("alpha")
+	id := e.lesson(a, "Webhook retries deliver duplicate events")
+	input := "ghp_" + strings.Repeat("a1", 15)
+	code, _, msg := e.raw("feedback", input, "--used", fmt.Sprint(id))
+	if code != 2 || strings.Contains(msg, input) {
+		t.Fatalf("feedback exit %d, stderr %q", code, msg)
 	}
 }

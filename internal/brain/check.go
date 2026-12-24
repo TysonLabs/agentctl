@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // RefusedError is a request that breaks a rule of the store.
@@ -28,32 +29,39 @@ var private = []struct {
 	{"a JSON web token", regexp.MustCompile(`\beyJ[\w-]{8,}\.eyJ[\w-]{8,}`)},
 	{"a Slack webhook", regexp.MustCompile(`hooks\.slack\.com/(?:services|workflows)/\w`)},
 	{"a password in a URL", regexp.MustCompile(`\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@<>${}*]{3,}@`)},
-	{"an email address", regexp.MustCompile(`\b[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}\b`)},
 	{"a social security number", regexp.MustCompile(`\b\d{3}-\d{2}-\d{4}\b`)},
 }
 
 var (
 	assigned = regexp.MustCompile(`(?i)(?:passw(?:or)?d|secret|token|api[_-]?key)["']?\s*[:=]\s*["']?([^\s"'` + "`" + `,;)]{12,})`)
 	digits   = regexp.MustCompile(`\b\d(?:[ -]?\d){12,18}\b`)
+	email    = regexp.MustCompile(`\b[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}\b`)
 	// Addresses reserved for documentation, and git's ssh user.
-	harmlessMail = regexp.MustCompile(`(?i)@(?:[\w-]+\.)*example\.(?:com|org|net)\b|\bgit@[\w.-]+|\bnoreply@[\w.-]+`)
+	harmlessMail = regexp.MustCompile(`(?i)@(?:[\w-]+\.)*example\.(?:com|org|net)$|^(?:git|noreply)@`)
 )
 
 // checkText refuses text that must not be stored. The error names the kind of
 // problem and never repeats the text.
 func checkText(name, text string, limit int) error {
-	if len(text) > limit {
+	if limit > 0 && len(text) > limit {
 		return refuse("%s has %d bytes; the limit is %d. Keep the one point that helps the next agent", name, len(text), limit)
+	}
+	if !utf8.ValidString(text) {
+		return refuse("%s is not valid UTF-8", name)
 	}
 	for _, r := range text {
 		if unicode.IsControl(r) && r != '\n' && r != '\t' {
 			return refuse("%s holds a control character", name)
 		}
 	}
-	clean := harmlessMail.ReplaceAllString(text, "")
 	for _, p := range private {
-		if p.re.MatchString(clean) {
+		if p.re.MatchString(text) {
 			return refuse("%s looks like it holds %s. Describe it without the value", name, p.what)
+		}
+	}
+	for _, addr := range email.FindAllString(text, -1) {
+		if !harmlessMail.MatchString(addr) {
+			return refuse("%s looks like it holds an email address. Describe it without the value", name)
 		}
 	}
 	for _, m := range assigned.FindAllStringSubmatch(text, -1) {
@@ -90,10 +98,17 @@ func luhn(s string) bool {
 
 var (
 	reCommit = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
-	rePR     = regexp.MustCompile(`^#?\d+$`)
+	rePR     = regexp.MustCompile(`^#?0*[1-9]\d*$`)
 	reRepo   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 	reTopic  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 )
+
+func checkRepo(repo string) error {
+	if !reRepo.MatchString(repo) {
+		return refuse("a repository is its short name, such as agentctl")
+	}
+	return checkText("the repository", repo, 0)
+}
 
 // ParseEvidence reads TYPE:REF.
 func ParseEvidence(spec string) (Evidence, error) {

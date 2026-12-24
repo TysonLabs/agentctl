@@ -5,11 +5,15 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/TysonLabs/agentctl/internal/flow/lessons"
 )
@@ -22,6 +26,17 @@ type exportLine struct {
 // Export writes every row as one line of JSON to path. It replaces the file
 // in one step, so a synced folder never sees half of it.
 func (s *Store) Export(ctx context.Context, path string) (int, error) {
+	db, err := os.Stat(s.path)
+	if err != nil {
+		return 0, err
+	}
+	dest, err := os.Stat(path)
+	if err == nil && os.SameFile(db, dest) {
+		return 0, refuse("the export must be a different file from the database")
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return 0, err
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return 0, err
 	}
@@ -35,7 +50,7 @@ func (s *Store) Export(ctx context.Context, path string) (int, error) {
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
 	n := 0
-	err = s.tx(ctx, func(tx *sql.Tx) error { // one transaction: a consistent copy
+	err = s.transaction(ctx, true, func(tx *sql.Tx) error { // one transaction: a consistent copy
 		if err := enc.Encode(exportLine{"agentbrain", map[string]any{"version": schemaVersion}}); err != nil {
 			return err
 		}
@@ -64,7 +79,7 @@ func (s *Store) Export(ctx context.Context, path string) (int, error) {
 				return err
 			}
 		}
-		return nil
+		return enc.Encode(exportLine{"end", map[string]any{"rows": n}})
 	})
 	if err != nil {
 		return 0, err
@@ -81,7 +96,9 @@ func (s *Store) Export(ctx context.Context, path string) (int, error) {
 	return n, os.Rename(f.Name(), path)
 }
 
-// Restore loads an export into an empty database, all or nothing.
+// Restore loads an export into an empty database, all or nothing. It does not
+// repeat the checks on private text: a rule that became stricter must never make
+// an old backup useless.
 func (s *Store) Restore(ctx context.Context, r io.Reader) (int, error) {
 	n := 0
 	err := s.tx(ctx, func(tx *sql.Tx) error {
@@ -94,15 +111,17 @@ func (s *Store) Restore(ctx context.Context, r io.Reader) (int, error) {
 		}
 		dec := json.NewDecoder(r)
 		dec.UseNumber()
+		dec.DisallowUnknownFields()
 		var head exportLine
-		if err := dec.Decode(&head); err != nil || head.Table != "agentbrain" || fmt.Sprint(head.Row["version"]) != fmt.Sprint(schemaVersion) {
+		if err := dec.Decode(&head); err != nil || head.Table != "agentbrain" || head.Row["version"] != json.Number(strconv.Itoa(schemaVersion)) {
 			return refuse("not an agentbrain export of version %d", schemaVersion)
 		}
-		columns := map[string][]string{}
+		type column struct{ name, kind string }
+		columns := map[string][]column{}
 		for _, t := range tables {
-			err := each(ctx, tx, "SELECT name FROM pragma_table_info(?)", []any{t}, func(rows *sql.Rows) error {
-				var c string
-				err := rows.Scan(&c)
+			err := each(ctx, tx, "SELECT name, type FROM pragma_table_info(?)", []any{t}, func(rows *sql.Rows) error {
+				var c column
+				err := rows.Scan(&c.name, &c.kind)
 				columns[t] = append(columns[t], c)
 				return err
 			})
@@ -113,30 +132,47 @@ func (s *Store) Restore(ctx context.Context, r io.Reader) (int, error) {
 		for {
 			var l exportLine
 			if err := dec.Decode(&l); err == io.EOF {
-				return nil
+				return refuse("the export ended before its row count")
 			} else if err != nil {
-				return err
+				return fmt.Errorf("line %d: invalid export JSON", n+2)
+			}
+			if l.Table == "end" {
+				if l.Row["rows"] != json.Number(strconv.Itoa(n)) || dec.Decode(&struct{}{}) != io.EOF {
+					return refuse("the export has an invalid row count or extra data")
+				}
+				return nil
 			}
 			cols := columns[l.Table]
 			if cols == nil || len(l.Row) != len(cols) {
 				return refuse("line %d does not fit this version", n+2)
 			}
+			names := make([]string, len(cols))
 			vals := make([]any, len(cols))
 			for i, c := range cols {
-				v, ok := l.Row[c]
+				names[i] = c.name
+				v, ok := l.Row[c.name]
 				if !ok {
 					return refuse("line %d does not fit this version", n+2)
 				}
-				if num, ok := v.(json.Number); ok {
+				switch {
+				case c.kind == "INTEGER":
+					num, _ := v.(json.Number)
 					i64, err := num.Int64()
 					if err != nil {
-						return err
+						return refuse("line %d has an invalid integer", n+2)
 					}
 					v = i64
+				case v == nil && c.name == "legacy":
+				default:
+					value, ok := v.(string)
+					if !ok {
+						return refuse("line %d has an invalid text field", n+2)
+					}
+					v = value
 				}
 				vals[i] = v
 			}
-			q := "INSERT INTO " + l.Table + " (" + strings.Join(cols, ", ") + ") VALUES (?" + strings.Repeat(", ?", len(cols)-1) + ")"
+			q := "INSERT INTO " + l.Table + " (" + strings.Join(names, ", ") + ") VALUES (?" + strings.Repeat(", ?", len(cols)-1) + ")"
 			if _, err := tx.ExecContext(ctx, q, vals...); err != nil {
 				return fmt.Errorf("line %d: %w", n+2, err)
 			}
@@ -167,12 +203,6 @@ func (s *Store) ImportLessons(ctx context.Context, dir string) (ImportResult, er
 	if err != nil {
 		return res, err
 	}
-	known := map[string]bool{}
-	for _, l := range v.Lessons {
-		for _, r := range lessonRepos(l.Repo) {
-			known[r] = true
-		}
-	}
 	err = s.tx(ctx, func(tx *sql.Tx) error {
 		for _, l := range v.Lessons {
 			if l.File == lessons.ArchiveFile {
@@ -192,20 +222,31 @@ func (s *Store) ImportLessons(ctx context.Context, dir string) (ImportResult, er
 				continue
 			}
 			repos := lessonRepos(l.Repo)
+			var bad error
 			for _, r := range repos {
+				if err := checkRepo(r); err != nil {
+					bad = err
+				}
 				e.Evidence = append(e.Evidence, Evidence{Repo: r, Type: "import", Ref: l.ID, Date: l.Date, Origin: true})
 			}
 			for _, also := range l.Also {
-				head, _, _ := strings.Cut(also, ":")
-				for _, w := range strings.FieldsFunc(head, func(r rune) bool { return strings.ContainsRune(" ,()/*", r) }) {
-					if known[w] && !e.repos()[w] {
-						e.Evidence = append(e.Evidence, Evidence{Repo: w, Type: "import", Ref: l.ID, Date: l.Last})
+				date, where, _ := strings.Cut(also, ", ")
+				if _, err := time.Parse(time.DateOnly, date); err != nil {
+					continue
+				}
+				where, _, _ = strings.Cut(where, ":")
+				where, _, _ = strings.Cut(where, " (")
+				for _, repo := range lessonRepos(where) {
+					if err := checkRepo(repo); err != nil {
+						bad = err
+					}
+					if !e.repos()[repo] {
+						e.Evidence = append(e.Evidence, Evidence{Repo: repo, Type: "import", Ref: l.ID, Date: date})
 					}
 				}
 			}
 			e.Everywhere = l.Used >= 2 || len(e.repos()) > len(repos)
-			var bad error
-			for _, t := range []string{e.Title, e.Body, e.Advice} {
+			for _, t := range slices.Concat([]string{e.Title, e.Body, e.Advice}, e.Topics) {
 				if err := checkText("the lesson", t, maxText); err != nil {
 					bad = err
 				}
@@ -235,7 +276,7 @@ func lessonRepos(s string) []string {
 	var out []string
 	for _, r := range strings.FieldsFunc(s, func(r rune) bool { return strings.ContainsRune("+,& ", r) }) {
 		r = r[strings.LastIndex(r, "/")+1:]
-		if reRepo.MatchString(r) {
+		if reRepo.MatchString(r) && !slices.Contains(out, r) {
 			out = append(out, r)
 		}
 	}
