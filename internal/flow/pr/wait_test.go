@@ -71,6 +71,44 @@ func TestReviewedHeadClean(t *testing.T) {
 	}
 }
 
+// Every string GraphQL variable goes with -f (raw), so a numeric-looking
+// owner/name stays a string; -F only for the Int! PR number. Same contract
+// as TestMergeGraphQLStringVariablesAreRawFields (#29).
+func TestWaitGraphQLStringVariablesAreRawFields(t *testing.T) {
+	f := &fake{summary: covered(head)}
+	var graphql []string
+	gh := func(ctx context.Context, args ...string) ([]byte, error) {
+		if len(args) > 1 && args[0] == "api" && args[1] == "graphql" {
+			graphql = append([]string(nil), args...)
+		}
+		return f.gh(ctx, args...)
+	}
+	r := Wait(context.Background(), Options{Repo: "true/null", PR: 7, Once: true, GH: gh})
+	if r.Status != StatusClean {
+		t.Fatalf("got %+v", r)
+	}
+	if len(graphql) == 0 {
+		t.Fatal("no GraphQL call")
+	}
+	got := strings.Join(graphql, " ")
+	if !strings.Contains(got, "-f o=true -f n=null -F p=7") {
+		t.Fatalf("GraphQL args use typed fields for string variables: %s", got)
+	}
+	for i, a := range graphql {
+		if a != "-F" && a != "-f" {
+			continue
+		}
+		if i+1 >= len(graphql) {
+			t.Fatalf("dangling %s in %s", a, got)
+		}
+		v := graphql[i+1]
+		wantF := strings.HasPrefix(v, "p=")
+		if wantF != (a == "-F") {
+			t.Errorf("%s %s: want -f for strings, -F only for p", a, v)
+		}
+	}
+}
+
 const threeThreads = `{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[
  {"id":"PRRT_open","isResolved":false,"comments":{"nodes":[{"author":{"login":"coderabbitai"},"path":"a.go","line":12,"originalLine":10,"url":"https://x/1","body":"_⚠️ Potential issue_ | _🟠 Major_\n\n<details>\n**Nil map write in Save.**\nmore"}]}},
  {"id":"PRRT_outdated","isResolved":false,"comments":{"nodes":[{"author":{"login":"coderabbitai"},"path":"b.go","line":null,"originalLine":40,"url":"https://x/2","body":"Old point"}]}},
