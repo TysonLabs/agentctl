@@ -21,8 +21,8 @@ background and keep working; your harness tells you when it exits. Never wait in
    builds and test runs in `agentflow lock run --name <name> -- <command>`, never a
    `mkdir`/`sleep` loop: it waits without polling, names the holder, and cannot leak.
 4. **Review with a different agent from the one that wrote the code:** if Claude wrote
-   it, `agentflow codex --base main --prompt-file brief.md --write --protocol fix`
-   (fix mode); if Codex or another agent wrote it, `agentflow claude` with the same
+   it, `agentflow codex --base origin/<the PR's base> --prompt-file brief.md --write
+   --protocol fix` (fix mode); if Codex or another agent wrote it, `agentflow claude` with the same
    flags. `--protocol` supplies the reviewer's rules and the output format, so the
    brief says only what changed, the contract it must keep, and where to look hardest.
    Name the targeted tests with `--test-cmd`. The JSON's `findings` lists each fix
