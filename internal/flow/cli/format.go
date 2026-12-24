@@ -542,17 +542,22 @@ func branchText(res branchResult, code int) string {
 	t := render.New("branch sync", status, code)
 	t.Field("branch", res.Branch).Field("head", res.Head).Field("base", res.Base).Field("base_sha", res.BaseSHA)
 	t.Field("ahead", res.Ahead).Field("behind", res.Behind).Field("incoming_total", res.IncomingTotal)
+	if m := res.Merge; m != nil {
+		t.Field("merge_commit", m.Commit).Field("fast_forward", m.FastForward)
+		t.Field("merge_in_progress", m.InProgress).Field("merge_aborted", m.Aborted)
+	}
 	t.Field("next", res.Next)
 	for _, reason := range res.Refusals {
 		t.Item("refused: %s", reason)
 	}
 	if m := res.Merge; m != nil {
-		t.Field("merge_commit", m.Commit).Field("fast_forward", m.FastForward)
-		t.Field("merge_in_progress", m.InProgress).Field("merge_aborted", m.Aborted)
 		for _, conflict := range m.Conflicts {
 			t.Item("conflict %s: %s", conflict.Path, conflict.Kind)
 		}
-		t.Indent("    ", m.GitOutput)
+		if m.GitOutput != "" { // "next" refers to it by this name
+			t.Item("git_output:")
+			t.Indent("    ", m.GitOutput)
+		}
 	}
 	for _, commit := range res.Incoming {
 		t.Item("incoming %s %s", commit.SHA, commit.Subject)
@@ -598,6 +603,16 @@ func redcheckText(res redcheck.Result, outDir string, code int) string {
 			t.Item("%s", phase.name)
 			t.Field("    exit", phase.run.Exit).Field("    timed_out", phase.run.TimedOut).Field("    log", phase.run.Log)
 		}
+	}
+	// "next" sends the reader to these lists.
+	for _, src := range res.TestInSource {
+		t.Item("test in source %s: %s", src.Path, strings.Join(src.Reasons, "; "))
+	}
+	for _, path := range res.Reverted {
+		t.Item("reverted: %s", path)
+	}
+	for _, path := range res.Spliced {
+		t.Item("spliced: %s", path)
 	}
 	for _, note := range res.Notes {
 		t.Item("%s", note)

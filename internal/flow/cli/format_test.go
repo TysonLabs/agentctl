@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/TysonLabs/agentctl/internal/flow/agent"
+	"github.com/TysonLabs/agentctl/internal/flow/branch"
 	"github.com/TysonLabs/agentctl/internal/flow/coderabbit"
 	"github.com/TysonLabs/agentctl/internal/flow/lessons"
 	"github.com/TysonLabs/agentctl/internal/flow/pr"
@@ -74,6 +75,40 @@ func TestFormatFlagOnEverySubcommand(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// "next" tells the reader to look at the reverted and test-in-source files,
+// so the text must name them.
+func TestRedcheckTextNamesFiles(t *testing.T) {
+	f := newSyncFixture(t, "main")
+	writeFile(t, f.repo, "a.txt", "changed\n")
+	args := []string{"redcheck", "--test", "true", "--uncommitted", "--dir", f.repo, "--format", "text", "--out", t.TempDir()}
+	code, out, stderr := run(t, args...)
+	if code != 2 || !strings.Contains(out, "\n- reverted: a.txt\n") {
+		t.Errorf("not red: exit %d, stdout %q, stderr %q", code, out, stderr)
+	}
+	writeFile(t, f.repo, "calc.py", "def test_calc():\n    pass\n")
+	code, out, stderr = run(t, args...)
+	if code != 3 || !strings.Contains(out, "\n- test in source calc.py: ") {
+		t.Errorf("inconclusive: exit %d, stdout %q, stderr %q", code, out, stderr)
+	}
+}
+
+// A refusal by git itself carries refusals and a merge result: every field
+// still comes before the lists, and git's output is labelled.
+func TestBranchTextFieldsBeforeLists(t *testing.T) {
+	out := branchText(branchResult{
+		Merge:    &branch.MergeResult{Outcome: branch.Overwrite, GitOutput: "would be overwritten:\n\tnew.txt"},
+		Refusals: []string{"the merge would overwrite untracked files"},
+		Next:     "move the files git names in git_output",
+	}, 2)
+	fields, lists, ok := strings.Cut(out, "\n- ")
+	if !ok || !strings.Contains(fields, "\nmerge_in_progress: false") || !strings.Contains(fields, "\nnext: ") {
+		t.Errorf("fields are not all before the lists:\n%s", out)
+	}
+	if !strings.Contains(lists, "\n- git_output:\n    would be overwritten:\n    \tnew.txt\n") {
+		t.Errorf("git output is not labelled:\n%s", out)
 	}
 }
 
