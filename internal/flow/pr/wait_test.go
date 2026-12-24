@@ -369,3 +369,39 @@ func TestTriggeredReviewWaitsUntilReviewed(t *testing.T) {
 		t.Fatalf("got %+v", r)
 	}
 }
+
+// The summary names the head before the round's threads are posted (#56):
+// neither clean nor a partial thread list may be returned until it settles.
+func TestFreshSummaryWaitsForLateThreads(t *testing.T) {
+	const settle = 300 * time.Millisecond
+	updated := time.Now()
+	summary := bot(covered(head))
+	summary["updated_at"] = updated.Format(time.RFC3339Nano)
+	f := &fake{pages: [][]map[string]any{{summary}}}
+	late := &fake{threads: threeThreads}
+	gh := func(ctx context.Context, args ...string) ([]byte, error) {
+		if args[0] == "api" && args[1] == "graphql" && time.Since(updated) > settle/3 {
+			return late.gh(ctx, args...)
+		}
+		return f.gh(ctx, args...)
+	}
+	r := Wait(context.Background(), Options{Repo: "o/r", PR: 7, Timeout: 5 * time.Second, Interval: 5 * time.Millisecond, Settle: settle, GH: gh})
+	if r.Status != StatusOpenThreads || len(r.OpenThreads) == 0 || time.Since(updated) < settle {
+		t.Fatalf("got %+v after %s", r, time.Since(updated))
+	}
+}
+
+func TestSettleWithOnce(t *testing.T) {
+	for _, tc := range []struct {
+		age  time.Duration
+		want Status
+	}{{time.Second, StatusWaiting}, {2 * time.Minute, StatusClean}} {
+		summary := bot(covered(head))
+		summary["updated_at"] = time.Now().Add(-tc.age).UTC().Format(time.RFC3339)
+		f := &fake{pages: [][]map[string]any{{summary}}}
+		r := Wait(context.Background(), Options{Repo: "o/r", PR: 7, Once: true, Settle: time.Minute, GH: f.gh})
+		if r.Status != tc.want {
+			t.Errorf("summary age %s: got %+v, want %s", tc.age, r, tc.want)
+		}
+	}
+}

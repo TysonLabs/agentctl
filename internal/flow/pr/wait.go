@@ -9,6 +9,10 @@
 // to thread replies) and the "CodeRabbit" commit status (it can stay PENDING
 // after the review is done). A clean round posts no review object at all.
 //
+// The summary can name the head before the round's inline threads are all
+// posted (#56), so its result counts only once the comment has been unchanged
+// for Options.Settle. A later edit of the comment only delays the answer.
+//
 // All GitHub access goes through the gh CLI, so agentflow holds no tokens.
 package pr
 
@@ -50,6 +54,7 @@ type Options struct {
 	PR       int           // pull request number
 	Timeout  time.Duration // overall deadline (ignored with Once)
 	Interval time.Duration // delay between checks
+	Settle   time.Duration // how long the summary comment must be unchanged before its result counts
 	Once     bool          // check once instead of waiting
 	Bodies   bool          // add each open thread's full first comment and reply count
 	GH       GH
@@ -109,7 +114,8 @@ type snapshot struct {
 	head, state, base string
 	draft             bool
 	summary           string
-	triggered         bool // the latest review-command reply still says "Review triggered."
+	summaryUpdated    time.Time // GitHub's updated_at of the summary comment
+	triggered         bool      // the latest review-command reply still says "Review triggered."
 	threads           []Thread
 	threadsComplete   bool
 }
@@ -157,7 +163,7 @@ func Wait(ctx context.Context, o Options) Result {
 			res.Error = err.Error() // transient: keep waiting
 		default:
 			res.Error = ""
-			if s, next, done := verdict(snap, &res); done {
+			if s, next, done := verdict(snap, &res, o.Settle); done {
 				return finish(s, next, "")
 			}
 		}
@@ -175,7 +181,7 @@ func Wait(ctx context.Context, o Options) Result {
 }
 
 // verdict fills res from snap and reports whether the wait is over.
-func verdict(snap snapshot, res *Result) (Status, string, bool) {
+func verdict(snap snapshot, res *Result, settle time.Duration) (Status, string, bool) {
 	res.Head = snap.head
 	covered := map[string]bool{}
 	for _, m := range coveredRe.FindAllStringSubmatch(snap.summary, -1) {
@@ -185,6 +191,9 @@ func verdict(snap snapshot, res *Result) (Status, string, bool) {
 	}
 	inProgress := inProgressRe.MatchString(snap.summary)
 	if covered[snap.head] && !inProgress {
+		if time.Since(snap.summaryUpdated) < settle {
+			return "", "", false // the round's inline threads may still be arriving
+		}
 		complete := snap.threadsComplete
 		res.OpenThreads, res.ThreadsComplete = snap.threads, &complete
 		if len(snap.threads) > 0 || !snap.threadsComplete {
@@ -237,7 +246,8 @@ func read(ctx context.Context, o Options) (snapshot, error) {
 		User struct {
 			Login string `json:"login"`
 		} `json:"user"`
-		Body string `json:"body"`
+		Body      string    `json:"body"`
+		UpdatedAt time.Time `json:"updated_at"`
 	}
 	if err := json.Unmarshal(out, &pages); err != nil {
 		return snap, fmt.Errorf("gh api issue comments: %w", err)
@@ -254,7 +264,7 @@ func read(ctx context.Context, o Options) (snapshot, error) {
 				continue
 			}
 			if summaryRe.MatchString(c.Body) {
-				snap.summary = c.Body
+				snap.summary, snap.summaryUpdated = c.Body, c.UpdatedAt
 			}
 		}
 	}

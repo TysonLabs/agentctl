@@ -713,6 +713,10 @@ no token.
   covers the PR's head commit (`coveredCommitId`) and no review is in progress. An older
   round's review, the "CodeRabbit" commit status (it can stay pending after the review)
   and empty-body bot reviews (replies to thread replies) are all ignored.
+- **The result settles first.** CodeRabbit can name the head in its summary before all of
+  the round's inline threads are posted, so exits 0 and 10 come only after the summary
+  comment has been unchanged for `--settle` (default 60s; `0` turns it off). `--once`
+  exits 2 until then.
 - **A requested review is waited out.** On a non-default base or a draft, CodeRabbit's
   summary keeps its "Review skipped" banner even after `@coderabbitai review` starts a
   review (`pr open`'s own request usually lands before the banner). While CodeRabbit's
@@ -744,7 +748,7 @@ no token.
 |---|---|---|
 | 0 | `clean` | the head is reviewed and no CodeRabbit thread is open |
 | 1 | `gh_error` / — | usage error, or gh failed on the first check |
-| 2 | `waiting` | `--once` only: the head is not reviewed yet |
+| 2 | `waiting` | `--once` only: the head is not reviewed yet, or the review has not settled |
 | 3 | `skipped` | review skipped (draft, non-default base, paused) and no requested review is running: comment `@coderabbitai review` (`pr open` already did for a non-default base; check the comment is there and that CodeRabbit replied) |
 | 4 | `rate_limited` | wait the time in CodeRabbit's comment, then `@coderabbitai review` |
 | 5 | `closed` | the PR is closed or merged and its head was never reviewed |
