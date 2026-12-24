@@ -118,7 +118,7 @@ func hashWorkTree(ctx context.Context, root string, readOnly bool) (treeState, e
 	tmpIndex := filepath.Join(tmpDir, "index")
 	// Starting from the real index keeps git's stat cache, so unchanged
 	// files are not rehashed. A missing index (a fresh repo) starts empty.
-	if err := copyFile(index, tmpIndex); err != nil && !os.IsNotExist(err) {
+	if err := copyIndex(index, tmpIndex); err != nil && !os.IsNotExist(err) {
 		return ts, fmt.Errorf("copying the git index: %v", err)
 	}
 	env := []string{"GIT_INDEX_FILE=" + tmpIndex}
@@ -150,6 +150,22 @@ func revTree(ctx context.Context, root, rev string) (string, error) {
 		return "", fmt.Errorf("cannot resolve %q to a tree", rev)
 	}
 	return out, nil
+}
+
+// copyIndex copies a git index and keeps its modification time. Git rehashes
+// a file whose timestamp is not older than the index's, because an edit of the
+// same size could hide behind equal timestamps. A copy stamped "now" would
+// make every file look older, and the gate would reuse a receipt for a tree
+// it never tested.
+func copyIndex(src, dst string) error {
+	info, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	if err := copyFile(src, dst); err != nil {
+		return err
+	}
+	return os.Chtimes(dst, info.ModTime(), info.ModTime())
 }
 
 func copyFile(src, dst string) error {

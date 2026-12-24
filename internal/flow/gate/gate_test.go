@@ -252,6 +252,41 @@ func counter(t *testing.T) (string, func() int) {
 	}
 }
 
+// An edit that keeps a file's size and timestamp is visible to git only
+// through the index's own timestamp, so the gate's copy must keep it.
+func TestSameSizeEditAtIndexTimeIsANewTree(t *testing.T) {
+	repo := newRepo(t)
+	// Leave the timestamp as the only signal, as within one second.
+	gitT(t, repo, "config", "core.trustctime", "false")
+	gitT(t, repo, "config", "core.checkStat", "minimal")
+	at := time.Now().Add(-time.Hour).Truncate(time.Second)
+	file, index := filepath.Join(repo, "a.txt"), filepath.Join(repo, ".git", "index")
+	stamp := func(path string) {
+		t.Helper()
+		if err := os.Chtimes(path, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stamp(file)
+	gitT(t, repo, "update-index", "--refresh")
+	stamp(index)
+	before, err := workTree(context.Background(), repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, file, "two\n") // the same size as "one\n"
+	stamp(file)
+	for name, hash := range map[string]func(context.Context, string) (treeState, error){"workTree": workTree, "readOnlyWorkTree": readOnlyWorkTree} {
+		after, err := hash(context.Background(), repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !after.dirty || after.tree == before.tree {
+			t.Errorf("%s missed the edit: %+v", name, after)
+		}
+	}
+}
+
 func TestReceiptsCacheByTreeAndRunString(t *testing.T) {
 	repo := newRepo(t)
 	run, runs := counter(t)
