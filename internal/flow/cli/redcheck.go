@@ -44,6 +44,8 @@ Flags:
   --out DIR         where red.log, green.log and result.json go
                     (default: a new temp dir)
 
+  --format json|text  JSON result (default) or a text summary
+
 Test files: *_test.go, test_*.py, *_test.py, conftest.py, *.test.{js,jsx,ts,tsx},
 *.spec.{js,jsx,ts,tsx}, and anything under a tests/, test/, __tests__/, spec/
 or testdata/ directory. A pattern without "/" matches the base name; with
@@ -101,6 +103,7 @@ func runRedcheck(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	fs.StringVar(&o.Dir, "dir", "", "")
 	fs.DurationVar(&o.Timeout, "timeout", 20*time.Minute, "")
 	fs.StringVar(&o.OutDir, "out", "", "")
+	format := formatFlag(fs)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprint(stdout, redcheckUsage)
@@ -169,7 +172,11 @@ func runRedcheck(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	out, _ := json.MarshalIndent(res, "", "  ")
 	out = append(out, '\n')
 	_ = os.WriteFile(filepath.Join(o.OutDir, "result.json"), out, 0o644)
-	_, _ = stdout.Write(out)
+	code, ok := redcheckExitCodes[res.Status]
+	if !ok {
+		code = 1
+	}
+	emit(stdout, *format, out, func() string { return redcheckText(res, o.OutDir, code) })
 	if res.Status != redcheck.StatusRed {
 		msg := res.Error
 		if msg == "" {
@@ -180,7 +187,6 @@ func runRedcheck(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	if res.CleanupError != "" {
 		fmt.Fprintf(stderr, "agentflow redcheck: cleanup: %s\n", res.CleanupError)
 	}
-	code, ok := redcheckExitCodes[res.Status]
 	if !ok {
 		fmt.Fprintf(stderr, "agentflow redcheck: unknown result status %q\n", res.Status)
 		return 1

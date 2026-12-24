@@ -288,7 +288,9 @@ checked_at: 2026-10-09T12:00:00Z
 The first line is always `<command>: <status> (exit N)`, then one `key: value` per line
 (empty fields left out), then lists (findings, threads, refusals, candidates) as `- …` lines
 with any body indented under them. The format never changes the exit code, and commands
-that save `<out>/result.json` (codex, claude, coderabbit) save the JSON in both formats.
+that save `<out>/result.json` (codex, claude, coderabbit, redcheck) save the JSON in both formats.
+For example, use `agentflow branch sync --format text` to read the branch status in a
+terminal or `agentflow gate --check --format text` to see which steps need a receipt.
 Text that comes from reviews or other tools is printed with control characters and bidi
 overrides escaped (`\x1b`, `\u202e`), so it cannot drive the terminal. `ship announce
 --verified` reads the JSON of `ship verify`, so save that, not the text.
@@ -1143,7 +1145,7 @@ fails with the fix too) · 124 timeout · 130 interrupted.
 ```sh
 agentflow lock run --name cargo -- cargo build --release   # waits for the lock, then runs
 agentflow lock run --name cargo --wait 20m -- make test     # exit 75 if not free in 20 min
-agentflow lock status                                       # every lock, held or not (JSON)
+agentflow lock status --format text                         # every lock, held or not
 ```
 
 Parallel agents on one machine tend to share a build with a hand-rolled lock:

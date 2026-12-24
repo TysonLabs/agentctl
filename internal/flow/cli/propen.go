@@ -41,6 +41,8 @@ open PR for the branch already exists, return it instead of opening another.
   --reviewer-mention TEXT  the review-request comment (default
                            "@coderabbitai review")
 
+  --format json|text  JSON result (default) or a text summary
+
 Every precondition is checked before anything is pushed, and a refusal lists
 every failed one: HEAD is on a branch that is not the base, the default
 branch or another long-lived branch; no uncommitted changes to tracked
@@ -105,6 +107,7 @@ func runPROpen(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	fs.StringVar(&o.Repo, "repo", "", "")
 	fs.BoolVar(&noReview, "no-review-request", false, "")
 	fs.StringVar(&mention, "reviewer-mention", pr.DefaultReviewMention, "")
+	format := formatFlag(fs)
 	pos, err := parseInterleaved(fs, args)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -170,13 +173,13 @@ func runPROpen(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
 		return writePROpenResult(pr.OpenResult{Status: pr.OpenError, Repo: o.Repo, Reasons: []string{},
-			Next: "install git, then run it again", Error: "git not found on PATH"}, stdout, stderr)
+			Next: "install git, then run it again", Error: "git not found on PATH"}, *format, stdout, stderr)
 	}
 	ghBin := os.Getenv("AGENTFLOW_GH")
 	if ghBin == "" {
 		if ghBin, err = exec.LookPath("gh"); err != nil {
 			return writePROpenResult(pr.OpenResult{Status: pr.OpenError, Repo: o.Repo, Reasons: []string{},
-				Next: "install gh or set AGENTFLOW_GH, then run it again", Error: "gh not found on PATH"}, stdout, stderr)
+				Next: "install gh or set AGENTFLOW_GH, then run it again", Error: "gh not found on PATH"}, *format, stdout, stderr)
 		}
 	}
 	o.GH = pr.GHCLIIn(ghBin, dir, 60*time.Second)
@@ -187,18 +190,18 @@ func runPROpen(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	if err != nil {
 		if ctx.Err() != nil {
 			return writePROpenResult(pr.OpenResult{Status: pr.OpenInterrupted, Repo: o.Repo, Reasons: []string{},
-				Next: "nothing was pushed; run it again", Error: "interrupted"}, stdout, stderr)
+				Next: "nothing was pushed; run it again", Error: "interrupted"}, *format, stdout, stderr)
 		}
 		return writePROpenResult(pr.OpenResult{Status: pr.OpenError, Repo: o.Repo, Reasons: []string{},
-			Next: "fix the error, then run it again", Error: err.Error()}, stdout, stderr)
+			Next: "fix the error, then run it again", Error: err.Error()}, *format, stdout, stderr)
 	}
 	o.Repo = repo
 
 	res := pr.Open(ctx, o)
-	return writePROpenResult(res, stdout, stderr)
+	return writePROpenResult(res, *format, stdout, stderr)
 }
 
-func writePROpenResult(res pr.OpenResult, stdout, stderr io.Writer) int {
+func writePROpenResult(res pr.OpenResult, format outputFormat, stdout, stderr io.Writer) int {
 	if res.Reasons == nil {
 		res.Reasons = []string{}
 	}
@@ -206,8 +209,11 @@ func writePROpenResult(res pr.OpenResult, stdout, stderr io.Writer) int {
 		res.CheckedAt = time.Now().UTC().Format(time.RFC3339)
 	}
 	out, _ := json.MarshalIndent(res, "", "  ")
-	_, _ = stdout.Write(append(out, '\n'))
 	code, ok := prOpenExitCodes[res.Status]
+	if !ok {
+		code = 1
+	}
+	emit(stdout, format, append(out, '\n'), func() string { return prOpenText(res, code) })
 	if !ok {
 		fmt.Fprintf(stderr, "agentflow pr open: unknown result status %q\n", res.Status)
 		return 1

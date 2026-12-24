@@ -30,6 +30,7 @@ never pushes and never forces.
                         report the conflicts (default: leave it in progress)
   --max-incoming N      list at most N incoming commits (default 20; the
                         total is always reported)
+  --format json|text  JSON result (default) or a text summary
 
 --merge refuses, listing every reason, when tracked files have uncommitted
 changes, a merge, rebase, cherry-pick or revert is in progress, HEAD is
@@ -81,6 +82,7 @@ func runBranch(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	fs.BoolVar(&merge, "merge", false, "")
 	fs.BoolVar(&abortStop, "abort-on-conflict", false, "")
 	fs.IntVar(&maxIncoming, "max-incoming", 20, "")
+	format := formatFlag(fs)
 	if err := fs.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprint(stdout, branchUsage)
@@ -141,7 +143,7 @@ func runBranch(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		}
 	}
 	out, _ := json.MarshalIndent(res, "", "  ")
-	_, _ = stdout.Write(append(out, '\n'))
+	emit(stdout, *format, append(out, '\n'), func() string { return branchText(res, code) })
 	return code
 }
 
