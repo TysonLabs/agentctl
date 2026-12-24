@@ -39,7 +39,7 @@ const (
 	StatusSkipped     Status = "skipped"      // review skipped (draft, non-default base, paused)
 	StatusRateLimited Status = "rate_limited" // CodeRabbit is rate-limited for this PR
 	StatusClosed      Status = "closed"       // PR closed or merged before its head was reviewed
-	StatusWaiting     Status = "waiting"      // --once: head not reviewed yet
+	StatusWaiting     Status = "waiting"      // --once: head not reviewed or its summary has not settled yet
 	StatusGHError     Status = "gh_error"     // gh failed on the first check (bad repo, PR, auth)
 	StatusTimeout     Status = "timeout"      // head never reviewed before the deadline
 	StatusInterrupted Status = "interrupted"  // the caller's context was cancelled
@@ -191,7 +191,7 @@ func verdict(snap snapshot, res *Result, settle time.Duration) (Status, string, 
 	}
 	inProgress := inProgressRe.MatchString(snap.summary)
 	if covered[snap.head] && !inProgress {
-		if time.Since(snap.summaryUpdated) < settle {
+		if settle > 0 && time.Since(snap.summaryUpdated) < settle {
 			return "", "", false // the round's inline threads may still be arriving
 		}
 		complete := snap.threadsComplete

@@ -405,3 +405,13 @@ func TestSettleWithOnce(t *testing.T) {
 		}
 	}
 }
+
+func TestZeroSettleDisablesDelayDespiteClockSkew(t *testing.T) {
+	summary := bot(covered(head))
+	summary["updated_at"] = time.Now().Add(time.Minute).UTC().Format(time.RFC3339)
+	f := &fake{pages: [][]map[string]any{{summary}}}
+	r := Wait(context.Background(), Options{Repo: "o/r", PR: 7, Once: true, Settle: 0, GH: f.gh})
+	if r.Status != StatusClean {
+		t.Fatalf("got %+v, want clean", r)
+	}
+}
